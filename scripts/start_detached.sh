@@ -1,6 +1,7 @@
 #!/bin/bash
 # Detached start of run_batch.sh: survives closing the terminal or the SSH session.
 # Usage: Q_BASIS=cc-pvdz|aug-cc-pvdz scripts/start_detached.sh RUN_NAME A:B [A:B ...]
+#   OPENEA_ADD=1 adds molecules to a batch of RUN_NAME that is already running.
 #   Q_BASIS = basis of the quadruples correction Delta_Q (required unless OPENEA_EXTRA_ARGS
 #   switches the electronic EA or the post-CC layer off): cc-pvdz (small) or aug-cc-pvdz
 #   (where it fits in memory, else cc-pvdz).
@@ -16,7 +17,8 @@ case " ${OPENEA_EXTRA_ARGS:-} " in
 esac
 mkdir -p "runs/$RUN"
 # Free scratch space, no leftovers, no broken result files (scripts/preflight.py --fix repairs).
-.venv/bin/python scripts/preflight.py "$RUN" || { echo "not started: preflight failed"; exit 1; }
+# OPENEA_ADD=1: add molecules to a batch of RUN that is still running (results left alone).
+.venv/bin/python scripts/preflight.py "$RUN" ${OPENEA_ADD:+--add} || { echo "not started: preflight failed"; exit 1; }
 STAMP="$(date +%Y%m%d_%H%M%S)"
 LOG="runs/$RUN/batch_$STAMP.console.log"
 setsid nohup scripts/run_batch.sh "$@" > "$LOG" 2>&1 < /dev/null &

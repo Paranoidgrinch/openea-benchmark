@@ -1,6 +1,8 @@
 """Checks before a batch (re)start; start_detached.sh runs it and stops on problems.
 
-Usage: .venv/bin/python scripts/preflight.py RUN_NAME [--fix]
+Usage: .venv/bin/python scripts/preflight.py RUN_NAME [--fix] [--add]
+
+--add: molecules join a batch of RUN that is still running; only the scratch is checked.
 
 * scratch: free space on the PySCF scratch file system ($OPENEA_PYSCF_SCRATCH, default
   /scratch/$USER/openea_pyscf); leftover batch scratch of batches that no longer run
@@ -173,10 +175,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run")
     parser.add_argument("--fix", action="store_true")
+    parser.add_argument("--add", action="store_true",
+                        help="molecules are added to a running batch of RUN: its results are left alone")
     args = parser.parse_args()
     problems = check_scratch(args.fix)
     if run_batch_alive(args.run):
-        problems.append(f"a batch of {args.run} is still running: results not checked, nothing moved")
+        if args.add:
+            print(f"a batch of {args.run} is running: results not checked (adding molecules)")
+        else:
+            problems.append(f"a batch of {args.run} is still running: results not checked, nothing moved "
+                            f"(to add molecules: OPENEA_ADD=1 scripts/start_detached.sh ...)")
     else:
         problems += check_results(args.run, args.fix)
     for problem in problems:
