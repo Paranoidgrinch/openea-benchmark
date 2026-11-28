@@ -93,6 +93,13 @@ def axial_cc(ints: AxialIntegrals, scf: AxialSCFResult, nelectron: int, nfrozen:
     (cc_pspace, m summed), the same equations as CCpy's dense ccsdt ("dense")."""
     from ccpy.models.system import System
 
+    if (set(methods) <= {"ccsd", "ccsd(t)"} and hasattr(ints.eri, "mo")
+            and (isinstance(scf, AxialUHFResult) or semicanonical) and symcc_engine()):
+        # m-blocked CCSD(T): equal to CCpy dense (TbO aDZ 6e-12 Eh, same time), integrals 1/8-1/11
+        out = symcc_ccsd_t(ints, scf, nelectron, nfrozen, with_t="ccsd(t)" in methods, convergence=convergence,
+                           max_iterations=max_iterations, diis_size=diis_size, diagnostics=diagnostics)
+        return out
+
     uhf = isinstance(scf, AxialUHFResult)
     if uhf:
         n = scf.mo_coeff[0].shape[1]
@@ -119,6 +126,20 @@ def axial_cc(ints: AxialIntegrals, scf: AxialSCFResult, nelectron: int, nfrozen:
         system.frozen_energy = calc_hf_frozen_core_energy(e1, e2, system)
         hamiltonian = getHamiltonian(e1, e2, system, True, True)
     return _run(system, hamiltonian, methods, convergence, max_iterations, diagnostics, None, diis_size)
+
+
+ENGINE_ENV = "OPENEA_AXIAL_CC_ENGINE"     # "symcc" (default when importable) or "ccpy"
+
+
+def symcc_engine() -> bool:
+    import os
+    if os.environ.get(ENGINE_ENV, "symcc").lower() == "ccpy":
+        return False
+    try:
+        import symcc.cc  # noqa: F401
+        return True
+    except ImportError:
+        return False
 
 
 def _m_of(ints: AxialIntegrals, c: np.ndarray) -> np.ndarray:
@@ -249,4 +270,151 @@ def _run(system, hamiltonian, methods, convergence, max_iterations, diagnostics=
             out["ccsd(t)"] = out["ccsd"] + float(driver.deltap3[0]["A"])
         else:
             out[method] = float(driver.correlation_energy)
+    return out
+
+
+# ---------------------------------------------------------------- m-blocked CCSD(T) (symcc)
+# CCpy keeps three dense n^4 integral arrays (TbO aQZ: 170 GB).  On axial orbitals every
+# integral <pq|rs> vanishes unless m_p + m_q = m_r + m_s; symcc stores only the allowed
+# blocks (vvvv: 1/8 - 1/11 of the dense array) and runs CCpy's CCSD equations on them.  The
+# blocks are built straight from the Cholesky vectors, never as a dense array.  (T) needs
+# no vvvv: it runs CCpy's Fortran loops on dense blocks of at most n_v^3 n_o.
+TWO_BODY_SLICES = tuple(a + b + c + d for a in "ov" for b in "ov" for c in "ov" for d in "ov")
+
+
+def _correlated_orbitals(ints: AxialIntegrals, scf, nelectron: int, nfrozen: int):
+    """(C_a, C_b, Fock_a, Fock_b, n_occ a, n_occ b) over the correlated orbitals, occupied first
+    (UHF canonical, ROHF semicanonical), as ``ccpy_hamiltonian``."""
+    from .scf import coulomb_exchange
+    if isinstance(scf, AxialUHFResult):
+        na, nb = scf.nocc
+        ca, cb = scf.mo_coeff
+    else:
+        na, nb = int(np.sum(scf.mo_occ > 0)), int(np.sum(scf.mo_occ > 1))
+        ca, cb, _, _ = semicanonical_orbitals(scf)
+    da, db = ca[:, :na] @ ca[:, :na].T, cb[:, :nb] @ cb[:, :nb].T
+    ja, ka = coulomb_exchange(ints.eri, da)
+    jb, kb = coulomb_exchange(ints.eri, db)
+    ca, cb = ca[:, nfrozen:], cb[:, nfrozen:]
+    fa = ca.T @ (ints.hcore + ja + jb - ka) @ ca
+    fb = cb.T @ (ints.hcore + ja + jb - kb) @ cb
+    return ca, cb, fa, fb, na - nfrozen, nb - nfrozen
+
+
+def _two_body_block(vec1, vec2, i1, i2, i3, i4, antisymmetrize: bool) -> np.ndarray:
+    """<pq|rs> = (pr|qs) [- (ps|qr)] for absolute orbital index arrays i1..i4 (p, q, r, s)."""
+    (r1, j1), (r2, j2) = vec1, vec2
+    nv = r1.shape[0]
+    a_r, a_i = r1[:, i1][:, :, i3].reshape(nv, -1), j1[:, i1][:, :, i3].reshape(nv, -1)
+    b_r, b_i = r2[:, i2][:, :, i4].reshape(nv, -1), j2[:, i2][:, :, i4].reshape(nv, -1)
+    out = (a_r.T @ b_r - a_i.T @ b_i).reshape(len(i1), len(i3), len(i2), len(i4)).transpose(0, 2, 1, 3)
+    if antisymmetrize:
+        c_r, c_i = r1[:, i1][:, :, i4].reshape(nv, -1), j1[:, i1][:, :, i4].reshape(nv, -1)
+        d_r, d_i = r2[:, i2][:, :, i3].reshape(nv, -1), j2[:, i2][:, :, i3].reshape(nv, -1)
+        out = out - (c_r.T @ d_r - c_i.T @ d_i).reshape(len(i1), len(i4), len(i2), len(i3)).transpose(0, 2, 3, 1)
+    return np.ascontiguousarray(out)
+
+
+def symcc_hamiltonian(ints: AxialIntegrals, scf, nelectron: int, nfrozen: int):
+    """(symcc blocked Hamiltonian, MO Cholesky vectors per spin, orbital data) for CCSD on
+    m blocks (combine="sum"); requires Cholesky integrals."""
+    from types import SimpleNamespace
+    from symcc.blocktensor import BlockTensor, Space
+    if not hasattr(ints.eri, "mo"):
+        raise NotImplementedError("m-blocked CC needs Cholesky integrals")
+    ca, cb, fa, fb, noa, nob = _correlated_orbitals(ints, scf, nelectron, nfrozen)
+    la, lb = _m_of(ints, ca), _m_of(ints, cb)
+    sp = {("a", "o"): Space(tuple(int(x) for x in la[:noa]), "sum"),
+          ("a", "v"): Space(tuple(int(x) for x in la[noa:]), "sum"),
+          ("b", "o"): Space(tuple(int(x) for x in lb[:nob]), "sum"),
+          ("b", "v"): Space(tuple(int(x) for x in lb[nob:]), "sum")}
+    offset = {("a", "o"): 0, ("a", "v"): noa, ("b", "o"): 0, ("b", "v"): nob}
+    vec = {"a": ints.eri.mo(ca), "b": ints.eri.mo(cb)}
+    H = SimpleNamespace(spaces=sp)
+    for spin, f in (("a", fa), ("b", fb)):
+        ns = SimpleNamespace()
+        for name in ("oo", "ov", "vo", "vv"):
+            n0 = offset[(spin, name[0])]
+            n1 = offset[(spin, name[1])]
+            block = f[n0:n0 + sp[(spin, name[0])].size, n1:n1 + sp[(spin, name[1])].size]
+            setattr(ns, name, BlockTensor.from_dense(block, [sp[(spin, name[0])], sp[(spin, name[1])]], (1, -1)))
+        setattr(H, spin, ns)
+    for pair in ("aa", "ab", "bb"):
+        ns = SimpleNamespace()
+        spins = pair * 2
+        for name in TWO_BODY_SLICES:
+            spaces = [sp[(spins[k], name[k])] for k in range(4)]
+            t = BlockTensor.zeros(spaces, (1, 1, -1, -1))
+            for keys in list(t.blocks):
+                idx = [offset[(spins[k], name[k])] + spaces[k].groups[keys[k]] for k in range(4)]
+                t.blocks[keys] = _two_body_block(vec[spins[0]], vec[spins[1]], *idx, antisymmetrize=pair != "ab")
+            setattr(ns, name, t)
+        setattr(H, pair, ns)
+    return H, vec, {"noa": noa, "nob": nob, "fa": fa, "fb": fb}
+
+
+def _dense_two_body(vec, pair: str, name: str, noa: int, nob: int) -> np.ndarray:
+    spins = pair * 2
+    off = {"a": noa, "b": nob}
+    n = {"a": vec["a"][0].shape[1], "b": vec["b"][0].shape[1]}
+    idx = [np.arange(0, off[spins[k]]) if name[k] == "o" else np.arange(off[spins[k]], n[spins[k]])
+           for k in range(4)]
+    return np.asfortranarray(_two_body_block(vec[spins[0]], vec[spins[1]], *idx, antisymmetrize=pair != "ab"))
+
+
+def ccsd_t_correction(T, vec, data, correlation: float) -> float:
+    """CCpy's CCSD(T) correction (Fortran loops, same formulas as run_ccp3("ccsd(t)")) from
+    blocked CCSD amplitudes; dense integral blocks of at most n_v^3 n_o."""
+    from types import SimpleNamespace
+    from ccpy.moments.crcc23 import calc_ccsdpt
+    noa, nob = data["noa"], data["nob"]
+    need = {"aa": ("vooo", "vvov", "oovv", "vovv", "ooov"),
+            "ab": ("ovoo", "vooo", "vvvo", "vvov", "vovv", "ovvv", "ooov", "oovo", "oovv"),
+            "bb": ("vooo", "vvov", "oovv", "vovv", "ooov")}
+    H = SimpleNamespace()
+    for spin, f, no in (("a", data["fa"], noa), ("b", data["fb"], nob)):
+        setattr(H, spin, SimpleNamespace(oo=np.asfortranarray(f[:no, :no]), vv=np.asfortranarray(f[no:, no:]),
+                                         ov=np.asfortranarray(f[:no, no:])))
+    for pair, names in need.items():
+        setattr(H, pair, SimpleNamespace(**{nm: _dense_two_body(vec, pair, nm, noa, nob) for nm in names}))
+    Td = SimpleNamespace(**{k: np.asfortranarray(getattr(T, k).to_dense()) for k in ("a", "b", "aa", "ab", "bb")})
+    system = SimpleNamespace(noccupied_alpha=noa, nunoccupied_alpha=H.a.vv.shape[0],
+                             noccupied_beta=nob, nunoccupied_beta=H.b.vv.shape[0], reference_energy=0.0)
+    with contextlib.redirect_stdout(io.StringIO()):
+        _, delta = calc_ccsdpt(Td, correlation, H, system, False)
+    return float(delta["A"])
+
+
+def symcc_ccsd_t(ints: AxialIntegrals, scf, nelectron: int, nfrozen: int, *, with_t: bool = True,
+                 convergence: float = 1e-9, max_iterations: int = 200, diis_size: int = 6,
+                 diagnostics: dict | None = None) -> dict:
+    """CCSD(T) correlation energies on m blocks; the same acceptance rules as ``_run``
+    (shifted retry, energy-stable stalled residual)."""
+    from symcc.cc import solve
+    H, vec, data = symcc_hamiltonian(ints, scf, nelectron, nfrozen)
+
+    def stable(history):
+        if len(history) < ENERGY_STABLE_WINDOW:
+            return False
+        tail = history[-ENERGY_STABLE_WINDOW:]
+        return (max(abs(e - tail[-1][1]) for _, e in tail) <= ENERGY_STABLE_TOLERANCE
+                and tail[-1][0] <= ENERGY_STABLE_MAX_RESIDUAL)
+    r = solve(H, "ccsd", conv=convergence, max_iter=max_iterations, diis_size=diis_size)
+    how = "CONVERGED" if r["converged"] else ("ENERGY_STABLE" if stable(r["history"]) else None)
+    if how is None:
+        last = r["correlation"]
+        r = solve(H, "ccsd", conv=convergence, max_iter=RETRY_ITERATION_FACTOR * max_iterations,
+                  diis_size=max(diis_size, 12), shift=RETRY_ENERGY_SHIFT)
+        how = "CONVERGED" if r["converged"] else ("ENERGY_STABLE" if stable(r["history"]) else None)
+        if diagnostics is not None:
+            diagnostics.setdefault("retried_with_shift", []).append("ccsd")
+        if how is None:
+            raise CCNotConverged(f"ccsd (symcc): no convergence (last E_corr {last:.6f} / {r['correlation']:.6f})")
+    if diagnostics is not None:
+        T = r["amplitudes"]
+        diagnostics["ccsd"] = {"max_t1": float(max(np.abs(T.a.to_dense()).max(), np.abs(T.b.to_dense()).max())),
+                               "engine": "SYMCC_M_BLOCKS", "acceptance": how}
+    out = {"ccsd": float(r["correlation"])}
+    if with_t:
+        out["ccsd(t)"] = out["ccsd"] + ccsd_t_correction(r["amplitudes"], vec, data, out["ccsd"])
     return out

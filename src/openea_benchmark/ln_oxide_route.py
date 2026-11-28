@@ -73,6 +73,7 @@ Q_ALLOWANCE_MIN_EV = 0.02
 INTEGRAL_OVERHEAD = 1.4
 CHOLESKY_VECTORS_PER_AO = 10
 SO_GUARD_GB = 120.0
+SO_BASE_MB = 6000                # GHF spinor Fock builds and buffers (TbO unc-aDZ: 17.1 GB peak in all)
 POINT_LIMIT_MB = 210000          # same per-point limit as the post-CC layer
 
 
@@ -153,10 +154,25 @@ def point_memory_mb(element: str, basis: str, cv: bool = False, so: bool = False
     nao, nfz, nel = _SIZES[key]
     cholesky = 6 * CHOLESKY_VECTORS_PER_AO * nao ** 3 * 8 / 1e6
     if so:
-        nocc, nvir = nel + 1 - 2 * nfz, 2 * nao - nel - 1
+        # Virtual spinors below the 5 Eh cutoff ~ those of the contracted basis (TbO unc-aDZ:
+        # 137 kept, 2 x 107 contracted AOs - 73 electrons = 141); measured peak 17.1 GB.
+        if (element, basis, cv, False) not in _SIZES:
+            _SIZES[(element, basis, cv, False)] = _basis_sizes(element, basis, cv, False)
+        nao_contracted = _SIZES[(element, basis, cv, False)][0]
+        nocc, nvir = nel + 1 - 2 * nfz, max(2 * nao_contracted - nel - 1, 1)
         gccsd = min(SO_GUARD_GB * 1e3, 8 * (nvir ** 4 + 2 * nocc * nvir ** 3) / 1e6)
-        return INTEGRAL_OVERHEAD * gccsd + cholesky
+        return INTEGRAL_OVERHEAD * gccsd + cholesky + SO_BASE_MB
     n = nao - nfz
+    from .axial.cc import symcc_engine
+    if symcc_engine():
+        # m-blocked CCSD(T): allowed integral blocks (<= 1/5 of the dense arrays; vvvv keeps
+        # 1/8 - 1/11 on axial orbitals), dense (T) blocks of n_v^3 n_o, MO Cholesky vectors.
+        no = (nel + 1) // 2 - nfz
+        nv = n - no
+        blocked = 3 * n ** 4 * 8 / 1e6 / 5
+        triples = 6 * nv ** 3 * no * 8 / 1e6
+        mo_vectors = 4 * CHOLESKY_VECTORS_PER_AO * nao * n ** 2 * 8 / 1e6
+        return INTEGRAL_OVERHEAD * (blocked + triples) + mo_vectors + cholesky
     return INTEGRAL_OVERHEAD * 3 * n ** 4 * 8 / 1e6 + cholesky
 
 
@@ -211,6 +227,19 @@ def total(rec: Mapping[str, Any], method: str = "ccsd(t)") -> float:
     return float(rec["e_scf"]) + float(rec["correlation"][method])
 
 
+def f_arrangement_unique(cfg) -> bool:
+    """No other Hund high-spin f arrangement with the same alpha and beta counts has the same
+    M_L: the determinant is then the only one of its (f count, M_L, M_S) and can be a single-
+    reference state.  Otherwise it mixes with the others in the axial field (TbO 4f9, 2026-11-28:
+    every unique determinant converged in CCSD, the 13 non-converging ones were all non-unique)."""
+    import itertools
+    ms = range(-3, 4)
+    na, nb = len(cfg.f_alpha), len(cfg.f_beta)
+    count = sum(1 for a in itertools.combinations(ms, na) for b in itertools.combinations(ms, nb)
+                if sum(a) + sum(b) == cfg.m_l)
+    return count == 1
+
+
 def screen_charge(element: str, charge: int, cache: Path, fn) -> dict:
     """Step 1-2 for one charge: screen records, candidates within the window, blocking
     unconverged configurations."""
@@ -236,6 +265,7 @@ def screen_charge(element: str, charge: int, cache: Path, fn) -> dict:
     rows = []
     for c, r in recs:
         row = {"label": c.label(), "config": asdict(c), "status": r["status"], "scf_model": r.get("scf_model"),
+               "single_determinant_f": f_arrangement_unique(c),
                "e_scf": r.get("e_scf"), "e_ccsd_t": total(r) if r["status"] == "COMPLETED" else None,
                "freeze_f": r["spec"]["freeze_f"]}
         if row["e_ccsd_t"] is not None:

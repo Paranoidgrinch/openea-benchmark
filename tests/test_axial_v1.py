@@ -6,7 +6,7 @@ from pyscf import cc, gto, scf
 
 from openea_benchmark.axial.basis import axial_ao_transform, axial_integrals
 from openea_benchmark.axial.cc import axial_cc
-from openea_benchmark.axial.scf import axial_rohf, minao_density
+from openea_benchmark.axial.scf import axial_rohf, axial_uhf, minao_density
 
 X3 = {0: (3, 3), 1: (1, 0), -1: (1, 0)}       # NH X 3Sigma-: pi+ pi- (alpha)
 A1 = {0: (3, 3), 1: (1, 1)}                    # NH a 1Delta, M_L = 2: pi+^2
@@ -238,3 +238,21 @@ def test_axial_ccsdt_as_m_conserving_ccp_equals_dense():
     u = axial_uhf(ints3, X3, minao_density(mol3, ints3))
     assert axial_cc(ints3, u, mol3.nelectron, 1, ("ccsdt",))["ccsdt"] == pytest.approx(
         axial_cc(ints3, u, mol3.nelectron, 1, ("ccsdt",), ccsdt="dense")["ccsdt"], abs=1e-8)
+
+
+@pytest.mark.parametrize("reference", ["rohf", "uhf"])
+def test_m_blocked_symcc_ccsd_t_equals_dense_ccpy(reference, monkeypatch):
+    """CCSD(T) on m blocks from Cholesky vectors (symcc + CCpy (T) loops) = CCpy dense."""
+    pytest.importorskip("symcc")
+    from openea_benchmark.axial.cc import ENGINE_ENV, symcc_ccsd_t
+    monkeypatch.setenv(ENGINE_ENV, "ccpy")      # reference: CCpy on dense integrals
+    mol = nh("aug-cc-pvdz")
+    ints = axial_integrals(mol, cholesky_tol=1e-10)
+    ref = (axial_rohf(ints, X3, minao_density(mol, ints)) if reference == "rohf"
+           else axial_uhf(ints, X3, minao_density(mol, ints)))
+    dense = axial_cc(ints, ref, mol.nelectron, 1, ("ccsd(t)",))
+    diag = {}
+    blocked = symcc_ccsd_t(ints, ref, mol.nelectron, 1, diagnostics=diag)
+    assert blocked["ccsd"] == pytest.approx(dense["ccsd"], abs=1e-8)
+    assert blocked["ccsd(t)"] == pytest.approx(dense["ccsd(t)"], abs=1e-8)
+    assert diag["ccsd"]["engine"] == "SYMCC_M_BLOCKS"
