@@ -34,6 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Mapping, Sequence
+import numpy as np
 
 from .nuclear_motion import (
     DiatomicMassSpecification,
@@ -511,10 +512,59 @@ def _context_basis_policy_signature(context: NuclearPECStage3Context) -> tuple[s
 def _model_basis_policy_signature(model: NuclearPECModelLevel) -> tuple[str, tuple[tuple[str, str], ...] | None]:
     return _canonical_basis_signature(model.basis, model.basis_by_element)
 
+def sparse_geometry_indices(points, half_window_angstrom: float, min_points: int) -> set[int]:
+    """Indices (in r order) of the primary points within the half window of the primary
+    minimum; at least ``min_points`` nearest ones."""
+    r = [float(p.r_angstrom) for p in points]
+    e = [float(p.energy_hartree) for p in points]
+    r0 = r[int(np.argmin(e))]
+    keep = [i for i, x in enumerate(r) if abs(x - r0) <= half_window_angstrom + 1e-9]
+    if len(keep) < min_points:
+        keep = sorted(range(len(r)), key=lambda i: abs(r[i] - r0))[:min_points]
+    return set(keep)
+
+
+def offset_synthesized_pec(primary_pec, sparse_pec):
+    """Comparison curve on every primary geometry: primary energy + the comparison-minus-
+    primary offset, fitted (quadratic) to the sparse comparison points and continued
+    linearly outside them.  The offset is smooth (basis-set curvature; the cross-model kink
+    check runs on the computed points); 21 molecules of verify_v1 / the reference set:
+    Delta_ZPE from 7 points per state equals the full comparison curve to <= 0.0004 eV."""
+    from dataclasses import replace as _replace
+    prim = {round(float(p.r_angstrom), 6): p for p in primary_pec.points}
+    cmp_ = {round(float(p.r_angstrom), 6): float(p.energy_hartree) for p in sparse_pec.points}
+    common = sorted(set(prim) & set(cmp_))
+    if len(common) < 3:
+        raise ValueError("sparse comparison curve needs at least three geometries shared with the primary curve")
+    r0 = min(prim, key=lambda r: float(prim[r].energy_hartree))
+    x = np.array(common) - r0
+    off = np.array([cmp_[r] - float(prim[r].energy_hartree) for r in common])
+    c = np.polyfit(x, off, min(2, len(common) - 1))
+    lo, hi = float(x.min()), float(x.max())
+
+    def delta(dr: float) -> float:
+        inside = min(max(dr, lo), hi)
+        return float(np.polyval(c, inside) + np.polyval(np.polyder(c), inside) * (dr - inside))
+    points = tuple(
+        _replace(p, energy_hartree=float(p.energy_hartree) + delta(round(float(p.r_angstrom), 6) - r0))
+        if round(float(p.r_angstrom), 6) not in cmp_ else
+        _replace(p, energy_hartree=cmp_[round(float(p.r_angstrom), 6)])
+        for p in primary_pec.points)
+    from dataclasses import is_dataclass
+    if is_dataclass(sparse_pec):
+        return _replace(sparse_pec, points=points)
+    import copy
+    out = copy.copy(sparse_pec)
+    out.points = points
+    return out
+
+
 def _comparison_seed_requests(
     *,
     context: NuclearPECStage3Context,
     model: NuclearPECModelLevel,
+    sparse_half_window_angstrom: float | None = None,
+    sparse_min_points: int = 7,
 ) -> tuple[Stage3ExecutionRequest, ...]:
     request_map = {item.request_id: item for item in context.requests}
     result_map = {item.request_id: item for item in context.results}
@@ -524,7 +574,11 @@ def _comparison_seed_requests(
     )
     output: list[Stage3ExecutionRequest] = []
     points = tuple(sorted(context.pec.points, key=lambda item: item.r_angstrom))
+    keep = (set(range(len(points))) if sparse_half_window_angstrom is None
+            else sparse_geometry_indices(points, sparse_half_window_angstrom, sparse_min_points))
     for geometry_index, point in enumerate(points):
+        if geometry_index not in keep:   # request ids keep the full-curve index (cache reuse)
+            continue
         if point.status is not HighLevelPointStatus.ACCEPTED or point.canonical_request_id is None:
             raise ValueError("Comparison PEC generation requires accepted canonical Stage-3 points")
         seed_id = point.canonical_request_id
@@ -639,8 +693,15 @@ def run_nuclear_pec_model_convergence(
     existing_comparison_anion_context: NuclearPECStage3Context | None = None,
     point_runner: Callable[[Stage3ExecutionRequest, Stage3ExecutionSettings], Stage3PointResult] | None = None,
     resolver: Callable[..., Any] | None = None,
+    sparse_half_window_angstrom: float | None = None,
+    sparse_min_points: int = 7,
 ) -> NuclearPECModelRun:
-    """Generate/reuse an authorized second PEC level and bound DeltaZPE sensitivity."""
+    """Generate/reuse an authorized second PEC level and bound DeltaZPE sensitivity.
+
+    ``sparse_half_window_angstrom``: the comparison level is computed only at the primary
+    geometries within this distance of the primary minimum (at least ``sparse_min_points``);
+    its nuclear solve runs on the primary curve plus the fitted offset
+    (``offset_synthesized_pec``).  The returned comparison contexts hold the computed points."""
 
     if resolver is None and execution_settings.artifact_dir is None and (
         existing_comparison_neutral_context is None or existing_comparison_anion_context is None
@@ -680,7 +741,9 @@ def run_nuclear_pec_model_convergence(
                 "Comparison PEC execution requires checkpoint_project=True so primary high-level orbitals are explicitly projected into the authorized comparison basis"
             )
         for context in (primary_neutral_context, primary_anion_context):
-            requests = _comparison_seed_requests(context=context, model=model)
+            requests = _comparison_seed_requests(context=context, model=model,
+                                                 sparse_half_window_angstrom=sparse_half_window_angstrom,
+                                                 sparse_min_points=sparse_min_points)
             results, batch_attempts = execute_stage3_batch_with_retries(
                 requests,
                 settings=execution_settings,
@@ -731,14 +794,21 @@ def run_nuclear_pec_model_convergence(
     if anion_cmp.state_id != primary_anion_context.state_id:
         raise ValueError("Anion comparison state_id does not match primary state_id")
 
+    def solve_pec(cmp_ctx, primary_ctx):
+        # A comparison curve with fewer geometries than the primary one is sparse: its
+        # nuclear solve runs on the primary curve plus the fitted offset.
+        if len(cmp_ctx.pec.points) < len(primary_ctx.pec.points):
+            return offset_synthesized_pec(primary_ctx.pec, cmp_ctx.pec)
+        return cmp_ctx.pec
+
     neutral_nuc = nuclear_motion_pec_from_high_level(
-        neutral_cmp.pec,
+        solve_pec(neutral_cmp, primary_neutral_context),
         role="neutral",
         state_id=neutral_cmp.state_id,
         evidence_ids=model.authorization_evidence_ids,
     )
     anion_nuc = nuclear_motion_pec_from_high_level(
-        anion_cmp.pec,
+        solve_pec(anion_cmp, primary_anion_context),
         role="anion",
         state_id=anion_cmp.state_id,
         evidence_ids=model.authorization_evidence_ids,

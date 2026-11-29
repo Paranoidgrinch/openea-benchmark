@@ -165,3 +165,23 @@ def test_flat_curve_may_shift_its_minimum_by_half_the_zero_point_amplitude():
     assert len(ids) == 3 and checks["re_shift_tolerance_angstrom"] == pytest.approx(0.085)
     ids, checks = cross_model_identity_evidence(prim, comp, ZPEStagePolicy(), 0.04)   # stiff: 0.05 A stays
     assert ids == () and checks["re_shift_tolerance_angstrom"] == pytest.approx(0.05)
+
+
+def test_sparse_comparison_indices_and_offset_synthesis():
+    from types import SimpleNamespace as NS
+    from openea_benchmark.adaptive.nuclear_motion_orchestration import offset_synthesized_pec, sparse_geometry_indices
+    from openea_benchmark.adaptive.stage3_pec import HighLevelPECPoint, HighLevelPointStatus
+    grid = [0.80 + 0.025 * i for i in range(40)]
+    prim_e = [morse(r, re=1.20, d=0.2, a=1.5) for r in grid]
+    pt = lambda r, e: HighLevelPECPoint(r, HighLevelPointStatus.ACCEPTED, "CCSD(T)", e, f"id{r:.3f}", (), (), None, (), ())
+    primary = NS(points=tuple(pt(r, e) for r, e in zip(grid, prim_e)))
+    keep = sparse_geometry_indices(primary.points, 0.075, 7)
+    assert len(keep) == 7 and all(abs(grid[i] - 1.20) <= 0.0751 for i in keep)
+    # comparison = primary + smooth offset a + b dr + c dr^2: reproduced exactly on every geometry
+    off = lambda r: -0.01 + 0.002 * (r - 1.2) + 0.004 * (r - 1.2) ** 2
+    sparse = NS(points=tuple(pt(grid[i], prim_e[i] + off(grid[i])) for i in sorted(keep)))
+    synth = offset_synthesized_pec(primary, sparse)
+    for p, r, e in zip(synth.points, grid, prim_e):
+        dr = min(max(r - 1.2, -0.075), 0.075)
+        expect = e + off(1.2 + dr) + (0.002 + 0.008 * dr) * (r - 1.2 - dr)   # linear outside the window
+        assert p.energy_hartree == pytest.approx(expect, abs=1e-10)

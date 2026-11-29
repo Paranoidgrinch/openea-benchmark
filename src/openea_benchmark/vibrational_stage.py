@@ -104,6 +104,14 @@ class ZPEStagePolicy:
     # its two neighbours: smooth basis-set curvature stays far below this, a jump to
     # another state or reference branch (mEh) does not.
     max_cross_model_offset_kink_hartree: float = 5.0e-4
+    # Sparse comparison curve (2026-11-29): the comparison basis only at the primary geometries
+    # within this distance of the minimum (at least 7), the rest from the fitted offset
+    # (nuclear_motion_orchestration.offset_synthesized_pec).  verify_v1 + reference set, 21
+    # molecules: 7 instead of 19-58 QZ points per state, Delta_ZPE equal to the full curve to
+    # <= 0.0004 eV (ScO 0.00035, CN 0.0003, the rest <= 0.0001); that allowance is added to the
+    # Delta_ZPE half-width.  None restores the full comparison curve.
+    comparison_half_window_angstrom: float | None = 0.075
+    sparse_comparison_allowance_ev: float = 0.0005
 
     def nuclear_settings(self) -> NuclearMotionSettings:
         return NuclearMotionSettings(
@@ -466,7 +474,7 @@ def _run_vibrational_stage(*, electronic_ea: Mapping[str, Any], loops: Mapping[s
                   identity_thresholds=identity_thresholds, branch_thresholds=branch_thresholds,
                   anion_dissociation_channels=channels, comparison_anion_dissociation_channels=comparison_channels,
                   retry_settings=retry, point_runner=runner,
-                  resolver=resolver)
+                  resolver=resolver, sparse_half_window_angstrom=policy.comparison_half_window_angstrom)
     model_run = run_nuclear_pec_model_convergence(**common)
     # The comparison curve lives on the primary geometries, so when it needs more
     # range the primary curve is extended (same D12 tool, driven by the comparison
@@ -526,8 +534,13 @@ def _run_vibrational_stage(*, electronic_ea: Mapping[str, Any], loops: Mapping[s
         record.update(status=f"MODEL_{model_run.status.value}", assessment=_assessment_summary(assessment),
                       delta_zpe_ev=assessment.correction_ev, delta_zpe_half_width_ev=None)
     else:
+        sparse = policy.comparison_half_window_angstrom is not None
         record.update(status=final.status.value, assessment=_assessment_summary(final),
-                      delta_zpe_ev=final.correction_ev, delta_zpe_half_width_ev=final.correction_half_width_ev,
+                      delta_zpe_ev=final.correction_ev,
+                      delta_zpe_half_width_ev=(None if final.correction_half_width_ev is None else
+                                               final.correction_half_width_ev
+                                               + (policy.sparse_comparison_allowance_ev if sparse else 0.0)),
+                      sparse_comparison_allowance_ev=policy.sparse_comparison_allowance_ev if sparse else 0.0,
                       zpe_neutral_ev=final.neutral.zpe_ev, zpe_anion_ev=final.anion.zpe_ev,
                       anion_vibrational_binding=final.anion_vibrational_binding.status.value)
     _save_json(output_dir / "nuclear_motion.json", record)

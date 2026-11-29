@@ -466,3 +466,28 @@ def test_interpolation_sensitivity_densifies_existing_pec_without_extrapolation(
     assert len(proposed) == len(source_r) - 1
     assert min(proposed) > min(source_r)
     assert max(proposed) < max(source_r)
+
+
+def test_sparse_comparison_level_computes_only_points_near_the_minimum_and_clears():
+    neutral = _context('neutral')
+    anion = _context('anion')
+    primary = _assessment(neutral, anion)
+    model = NuclearPECModelLevel(
+        'TZ-check', 'aug-cc-pVTZ', {'H': 'aug-cc-pVTZ'}, ('CCSD', 'CCSD(T)'),
+        ('PRECISION_CONTROLLER:AUTHORIZED_TZ_D12_COMPARISON',), 'explicit test comparison',
+    )
+    kw = dict(primary_assessment=primary, primary_neutral_context=neutral, primary_anion_context=anion,
+              model=model, masses=MASS, nuclear_settings=NSET, execution_settings=ESET,
+              identity_thresholds=object(), branch_thresholds=object(), point_runner=_fake_runner,
+              resolver=_fake_resolver, sparse_half_window_angstrom=0.075, sparse_min_points=7)
+    first = run_nuclear_pec_model_convergence(**kw)
+    assert first.status is NuclearPECModelRunStatus.CROSS_MODEL_IDENTITY_REVIEW_REQUIRED
+    n_full = len(neutral.pec.points)
+    n_sparse = len(first.comparison_neutral_context.pec.points)
+    assert 5 <= n_sparse < n_full
+    run = run_nuclear_pec_model_convergence(
+        **kw, cross_model_identity_evidence_ids=('STATE_IDENTITY:CROSS_BASIS_CLEARED',),
+        existing_comparison_neutral_context=first.comparison_neutral_context,
+        existing_comparison_anion_context=first.comparison_anion_context)
+    assert run.status is NuclearPECModelRunStatus.MODEL_EVIDENCE_READY
+    assert run.final_primary_assessment.status is NuclearMotionStatus.CLEARED
