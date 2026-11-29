@@ -208,7 +208,12 @@ def cached_point(spec: PointSpec, cache: Path, fn: Callable[[PointSpec], dict] =
     path = Path(cache) / f"{spec.key()}.json"
     if path.is_file():
         return json.loads(path.read_text())
-    rec = fn(spec)
+    from .point_timing import timed_point
+    with timed_point(Path(cache).parent if fn is compute_point else None, stage="route_b", request_id=spec.key(),
+                     basis=spec.basis, method="+".join(spec.methods) or "so", cv=spec.cv,
+                     estimate_mb=round(spec.reserve_mb())) as timing:
+        rec = fn(spec)
+        timing["status"] = rec.get("status")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(rec, default=float))
     return rec

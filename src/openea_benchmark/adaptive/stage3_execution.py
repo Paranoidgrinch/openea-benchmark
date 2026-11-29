@@ -1057,15 +1057,22 @@ def run_stage3_point(
     """
     settings = settings or Stage3ExecutionSettings()
     implementation = runner or _run_stage3_point_pyscf
-    try:
-        result = implementation(request, settings)
-    except Exception as exc:  # preserve evidence rather than losing the job
-        return _empty_result(
-            request,
-            PointExecutionStatus.ERROR,
-            error_type=type(exc).__name__,
-            error_message=str(exc),
-        )
+    from ..point_timing import timed_point
+    log_dir = (Path(settings.artifact_dir).parent if settings.artifact_dir and runner is None else None)
+    with timed_point(log_dir, stage=Path(settings.artifact_dir).parent.name if log_dir else None,
+                     request_id=request.request_id, basis=str(request.basis), charge=request.charge,
+                     spin_2s=request.spin_2s, frozen_core=settings.frozen_core) as timing:
+        try:
+            result = implementation(request, settings)
+        except Exception as exc:  # preserve evidence rather than losing the job
+            timing["status"] = "ERROR"
+            return _empty_result(
+                request,
+                PointExecutionStatus.ERROR,
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+            )
+        timing["status"] = getattr(result.status, "value", str(result.status))
     if not isinstance(result, Stage3PointResult):
         raise TypeError("Stage-3 runner must return Stage3PointResult")
     if result.request_id != request.request_id or result.job_id != request.job_id:

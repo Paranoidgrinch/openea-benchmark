@@ -507,10 +507,19 @@ def cached_point(spec: Any, basis: str, method: str, policy: PostCCSDTStagePolic
 
 
 def _run_point(spec: Any, basis: str, method: str, policy: PostCCSDTStagePolicy, path: str) -> dict:
-    signature = _point_signature(spec, basis, method, policy)
     cached = cached_point(spec, basis, method, policy, path)
     if cached is not None:
         return cached
+    from .point_timing import timed_point
+    with timed_point(Path(path).parent.parent, stage="post_ccsd_t", request_id=Path(path).stem, basis=basis,
+                     method=method, role=spec.role) as timing:
+        rec = _run_point_body(spec, basis, method, policy, path)
+        timing["status"] = rec.get("status")
+    return rec
+
+
+def _run_point_body(spec: Any, basis: str, method: str, policy: PostCCSDTStagePolicy, path: str) -> dict:
+    signature = _point_signature(spec, basis, method, policy)
     from ccpy.drivers.driver import Driver
     from .adaptive.stage3_execution import valence_frozen_core_orbitals
     record: dict[str, Any] = {"signature": signature, "role": spec.role, "basis": basis, "method": method}
