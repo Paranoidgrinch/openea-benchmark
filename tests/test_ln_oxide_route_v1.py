@@ -4,7 +4,7 @@ import json
 import pytest
 
 from openea_benchmark import ln_oxide_route as rb
-from openea_benchmark.axial.ln_oxide import LnConfig
+from openea_benchmark.axial.ln_diatomic import LnXConfig as LnConfig
 
 H = 1.0 / 27.211386245988
 
@@ -12,10 +12,10 @@ H = 1.0 / 27.211386245988
 def fake_energy(spec):
     """Neutral: f8 6s ML=3 lowest; anion: f8 6s2 ML=3 lowest; harmonic wells at 1.80 / 1.85 A."""
     cfg = LnConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()})
-    anion = cfg.nf + cfg.ns == 65 - 54 - 1
+    anion = cfg.nf + cfg.ns + cfg.nd == 65 - 54 - 1
     r0 = 1.85 if anion else 1.80
     base = -100.0 - (0.04 if anion else 0.0)        # EA ~ 1.09 eV before corrections
-    base += 0.004 * (3 - cfg.m_l) + (0.2 if cfg.nf == 9 else 0.0)
+    base += 0.004 * (3 - cfg.m_l) + (0.2 if cfg.nf == 9 else 0.0) + 0.3 * cfg.nd + (0.1 if cfg.ns == 0 else 0.0)
     return base + 0.3 * (spec.r - r0) ** 2
 
 
@@ -25,6 +25,10 @@ def fake_point(spec):
         return {**rec, "status": "COMPLETED", "delta_so_hartree": -0.002, "delta_so_hf_hartree": -0.0019,
                 "omega_twice": 1}
     cfg = LnConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()})
+    if not spec.methods:          # SCF only (screen distance scan, SCF pre-screen)
+        return {**rec, "status": "COMPLETED", "e_scf": fake_energy(spec) + 0.5 + (0.5 if cfg.nf == 9 and FAIL_F9 else 0.0),
+                "scf_converged": True, "correlation": {}, "f_purity": {"a3": 1.0},
+                "scf_model": "frozen_f" if spec.freeze_f else "free"}
     if cfg.nf == 9 and FAIL_F9:
         return {**rec, "status": "CC_NOT_CONVERGED", "e_scf": fake_energy(spec) + 0.5, "scf_converged": True,
                 "correlation": {}, "f_purity": {}, "scf_model": "frozen_f"}
@@ -44,7 +48,8 @@ FAIL_F9 = False
 def test_route_selection():
     assert rb.route_b_element("Tb", "O") == "Tb" and rb.route_b_element("O", "Pr") == "Pr"
     assert rb.route_b_element("La", "O") is None and rb.route_b_element("Lu", "O") is None
-    assert rb.route_b_unavailable("Pr", "F").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_element("Pr", "F") == "Pr" and rb.route_b_pair("H", "Tb") == ("Tb", "H")
+    assert rb.route_b_unavailable("Pr", "I").startswith("ROUTE_B_NOT_AVAILABLE")
     assert rb.route_b_unavailable("U", "O").startswith("ROUTE_B_NOT_AVAILABLE")
     assert rb.route_b_unavailable("Th", "O") is None and rb.route_b_unavailable("O", "H") is None
 
@@ -88,7 +93,7 @@ def test_unconverged_configuration_far_above_does_not_block(tmp_path, monkeypatc
 
 def test_unconverged_configuration_close_in_scf_blocks(tmp_path, monkeypatch):
     monkeypatch.setattr(__import__(__name__), "FAIL_F9", True)
-    monkeypatch.setattr(rb, "UNCONVERGED_SCF_MARGIN_EV", 10.0)
+    monkeypatch.setattr(rb, "UNCONVERGED_SCF_MARGIN_EV", 100.0)
     rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "rb", point_fn=fake_point)
     assert rec["status"] == "UNRESOLVED" and "screen" in rec["reason"]
     assert rb.final_verdict(rec)["outcome"] == "UNRESOLVED"
@@ -96,8 +101,8 @@ def test_unconverged_configuration_close_in_scf_blocks(tmp_path, monkeypatch):
 
 def test_workflow_fails_closed_for_open_f_pairs_outside_the_model(tmp_path):
     from openea_benchmark.workflow import main
-    assert main(["--atoms", "Pr", "F", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
-    verdict = json.loads((tmp_path / "PrF" / "final_verdict.json").read_text())
+    assert main(["--atoms", "Pr", "I", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
+    verdict = json.loads((tmp_path / "PrI" / "final_verdict.json").read_text())
     assert verdict["final_verdict"]["outcome"] == "UNRESOLVED"
     assert verdict["final_verdict"]["blocking"][0].startswith("ROUTE_B_NOT_AVAILABLE")
 
@@ -106,12 +111,29 @@ def test_workflow_runs_route_b_for_a_lanthanide_monoxide(tmp_path, monkeypatch):
     from openea_benchmark import workflow
     seen = {}
 
-    def fake_run(*, element, output_dir):
+    def fake_run(*, element, output_dir, partner="O"):
         seen["element"] = element
+        seen["partner"] = partner
         return {"status": "CLEARED", "ea0_ev": 1.2, "ea0_lower_ev": 1.1, "ea0_upper_ev": 1.3,
                 "competitor_widening_ev": {}}
     monkeypatch.setattr(rb, "run_route_b", fake_run)
     assert workflow.main(["--atoms", "Tb", "O", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
     verdict = json.loads((tmp_path / "TbO" / "final_verdict.json").read_text())
-    assert seen["element"] == "Tb" and verdict["route"] == "B_AXIAL_LN_OXIDE"
+    assert seen["element"] == "Tb" and seen["partner"] == "O" and verdict["route"] == "B_AXIAL_LN_DIATOMIC"
     assert verdict["outcome"] == "EA" and verdict["final_verdict"]["ea_ev"] == 1.2
+
+
+
+def test_general_partner_occupations_and_screen_distance(tmp_path):
+    from openea_benchmark.axial import ln_diatomic as d
+    from openea_benchmark.axial import ln_oxide as o
+    assert d.molecular_closed_per_m("O") == {m: n for m, n in o.CLOSED_PER_M.items()}
+    assert d.molecular_closed_per_m("F") == d.molecular_closed_per_m("O")      # F- and O2- are both [Ne]
+    assert d.molecular_closed_per_m("H")[0] == 12 and d.molecular_closed_per_m("Cl")[0] == 16
+    assert d.metal_valence_electrons("Tb", "F", 0) == 10 and d.metal_valence_electrons("Tb", "O", -1) == 10
+    cfg = d.LnXConfig((3, 2, 1, 0, -1, -2, -3), (3,), 1, 0, (2,), ())
+    assert cfg.label() == "4f8[a3,2,1,0,-1,-2,-3;b3] 6s1 5d1[a2] ML=5 2S=8" and cfg.spin == 8
+    occ = d.molecular_occupation(cfg, "F")
+    assert occ[2] == (4, 2) and occ[3] == (1, 1) and occ[0] == (16, 14)   # 3d4d + f + 5d; core + f + 6s
+    scan = rb.screen_distance("Tb", "O", tmp_path / "p", fake_point)
+    assert scan["status"] == "SCANNED" and scan["r_screen"] == pytest.approx(1.80, abs=0.021)

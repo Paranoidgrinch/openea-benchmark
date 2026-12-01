@@ -59,6 +59,14 @@ LANTHANIDES_ALL = ("La",) + ROUTE_B_LANTHANIDES + ("Lu",)
 ACTINIDES = ("Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr")
 
 R_SCREEN_ANGSTROM = 1.82          # LnO screen distance; the aTZ walk finds R_e from here
+# Ln-X beyond the monoxides (2026-12-01): the screen distance comes from a frozen-f aDZ SCF scan of
+# one representative configuration (R_SCAN_ANGSTROM, rounded to WALK_STEP); every configuration is
+# first solved at SCF level, and only the SCREEN_KEEP_PER_F lowest of each f count within
+# SCREEN_SCF_WINDOW_EV of that f count's lowest go on to the CCSD(T) screen (HF orders the
+# configurations of one f count reliably, not across f counts: the UO pilot).
+R_SCAN_ANGSTROM = tuple(round(1.5 + 0.1 * i, 2) for i in range(19))
+SCREEN_KEEP_PER_F = 4
+SCREEN_SCF_WINDOW_EV = 2.0
 SCREEN_WINDOW_EV = 0.5
 COMPETITOR_RECHECK_EV = 0.1
 UNCONVERGED_SCF_MARGIN_EV = 4.0
@@ -77,36 +85,38 @@ SO_BASE_MB = 6000                # GHF spinor Fock builds and buffers (TbO unc-a
 POINT_LIMIT_MB = 210000          # same per-point limit as the post-CC layer
 
 
-def route_b_element(atom_a: str, atom_b: str) -> str | None:
-    """The lanthanide of an LnO pair that Route B treats, else None."""
-    pair = {atom_a, atom_b}
-    for ln in ROUTE_B_LANTHANIDES:
-        if pair == {ln, "O"}:
-            return ln
+def route_b_pair(atom_a: str, atom_b: str) -> tuple[str, str] | None:
+    """(lanthanide, partner) of a pair Route B treats: Ce-Yb with an electronegative main-group
+    partner of the ionic model (``axial.ln_diatomic.PARTNER_ACCEPTS``), else None."""
+    from .axial.ln_diatomic import PARTNER_ACCEPTS
+    for ln, x in ((atom_a, atom_b), (atom_b, atom_a)):
+        if ln in ROUTE_B_LANTHANIDES and x in PARTNER_ACCEPTS:
+            return ln, x
     return None
+
+
+def route_b_element(atom_a: str, atom_b: str) -> str | None:
+    """The lanthanide of a pair Route B treats, else None."""
+    pair = route_b_pair(atom_a, atom_b)
+    return None if pair is None else pair[0]
 
 
 def route_b_unavailable(atom_a: str, atom_b: str) -> str | None:
     """Reason why an open-f pair cannot run on any route yet (None: not such a pair)."""
     pair = {atom_a, atom_b}
     open_f = [el for el in pair if el in ROUTE_B_LANTHANIDES or (el in ACTINIDES and el not in ("Ac", "Th"))]
-    if not open_f or route_b_element(atom_a, atom_b):
+    if not open_f or route_b_pair(atom_a, atom_b):
         return None
-    return (f"ROUTE_B_NOT_AVAILABLE: open-f element {open_f[0]} only as a monoxide of a lanthanide "
-            f"(axial ionic model Ln^(2-q)+ O^2-)")
+    from .axial.ln_diatomic import PARTNER_ACCEPTS
+    return (f"ROUTE_B_NOT_AVAILABLE: open-f element {open_f[0]}: route B covers lanthanides with "
+            f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model); not yet actinides, two open shells "
+            f"or electropositive/covalent partners")
 
 
-def screen_candidates(element: str, charge: int):
-    """Ln^(2-q)+: k valence electrons beyond [Xe]; f^(k-ns) 6s^ns, ns = 0..2 (6s^2 only for
-    the anion, 6s^0 not for the anion)."""
-    from .axial.ln_oxide import XE_CORE, Z, f_configurations
-    k = Z[element] - XE_CORE - (2 + charge)
-    out = []
-    for ns in (0, 1, 2):
-        nf = k - ns
-        if 0 <= nf <= 14 and (ns < 2 or charge < 0) and not (ns == 0 and charge < 0):
-            out += f_configurations(nf, ns)
-    return out
+def screen_candidates(element: str, charge: int, partner: str = "O"):
+    """f^(k-ns-nd) 6s^ns 5d^nd (ns = 0..2, nd = 0..1) of Ln^(v+q)+ X^v- (``ln_diatomic``)."""
+    from .axial.ln_diatomic import screen_candidates as general
+    return general(element, partner, charge, max_nd=1)
 
 
 @dataclass(frozen=True)
@@ -119,27 +129,28 @@ class PointSpec:
     freeze_f: bool = False
     cv: bool = False
     so: bool = False
+    partner: str = "O"
 
     def key(self) -> str:
-        from .axial.ln_oxide import LnConfig
-        label = LnConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in self.config.items()}).label()
+        label = _config(self).label()
         kind = "so" if self.so else ("cv" if self.cv else "")
-        return (f"{self.element}O_{label.replace(' ', '_')}_{kind}{self.basis}_{self.r:.4f}_"
+        return (f"{self.element}{self.partner}_{label.replace(' ', '_')}_{kind}{self.basis}_{self.r:.4f}_"
                 f"{'+'.join(self.methods)}{'_frozenf' if self.freeze_f else ''}")
 
     def reserve_mb(self) -> float:
-        return point_memory_mb(self.element, self.basis, self.cv, self.so)
+        return point_memory_mb(self.element, self.basis, self.cv, self.so, self.partner)
 
 
-def _basis_sizes(element: str, basis: str, cv: bool, so: bool) -> tuple[int, int, int]:
-    """(AOs, frozen orbitals, electrons of the neutral) of LnO in this basis."""
+def _basis_sizes(element: str, basis: str, cv: bool, so: bool, partner: str = "O") -> tuple[int, int, int]:
+    """(AOs, frozen orbitals, electrons of the neutral) of Ln-X in this basis."""
     from pyscf import gto
     from .adaptive.stage3_execution import valence_frozen_core_orbitals
-    from .axial.ln_oxide import CV_FROZEN_LN, _ln_basis
-    o_basis = f"aug-cc-pwcv{basis.lower()}z" if cv else f"aug-cc-pv{basis.lower()}z"
-    mol = gto.M(atom=f"{element} 0 0 0; O 0 0 {R_SCREEN_ANGSTROM}", verbose=0,
-                basis={element: _ln_basis(element, basis, uncontract=so, cv=cv), "O": o_basis},
-                spin=gto.charge(element) % 2)
+    from .axial.ln_diatomic import CV_FROZEN_LN, partner_basis
+    from .axial.ln_oxide import _ln_basis
+    mol = gto.M(atom=f"{element} 0 0 0; {partner} 0 0 {R_SCREEN_ANGSTROM}", verbose=0,
+                basis={element: _ln_basis(element, basis, uncontract=so, cv=cv),
+                       partner: partner_basis(partner, basis, cv)},
+                spin=(gto.charge(element) + gto.charge(partner)) % 2)
     nfz = CV_FROZEN_LN if cv else valence_frozen_core_orbitals(mol)
     return mol.nao_nr(), nfz, mol.nelectron
 
@@ -147,18 +158,18 @@ def _basis_sizes(element: str, basis: str, cv: bool, so: bool) -> tuple[int, int
 _SIZES: dict = {}
 
 
-def point_memory_mb(element: str, basis: str, cv: bool = False, so: bool = False) -> float:
-    key = (element, basis, cv, so)
+def point_memory_mb(element: str, basis: str, cv: bool = False, so: bool = False, partner: str = "O") -> float:
+    key = (element, basis, cv, so, partner)
     if key not in _SIZES:
-        _SIZES[key] = _basis_sizes(element, basis, cv, so)
+        _SIZES[key] = _basis_sizes(element, basis, cv, so, partner)
     nao, nfz, nel = _SIZES[key]
     cholesky = 6 * CHOLESKY_VECTORS_PER_AO * nao ** 3 * 8 / 1e6
     if so:
         # Virtual spinors below the 5 Eh cutoff ~ those of the contracted basis (TbO unc-aDZ:
         # 137 kept, 2 x 107 contracted AOs - 73 electrons = 141); measured peak 17.1 GB.
-        if (element, basis, cv, False) not in _SIZES:
-            _SIZES[(element, basis, cv, False)] = _basis_sizes(element, basis, cv, False)
-        nao_contracted = _SIZES[(element, basis, cv, False)][0]
+        if (element, basis, cv, False, partner) not in _SIZES:
+            _SIZES[(element, basis, cv, False, partner)] = _basis_sizes(element, basis, cv, False, partner)
+        nao_contracted = _SIZES[(element, basis, cv, False, partner)][0]
         nocc, nvir = nel + 1 - 2 * nfz, max(2 * nao_contracted - nel - 1, 1)
         gccsd = min(SO_GUARD_GB * 1e3, 8 * (nvir ** 4 + 2 * nocc * nvir ** 3) / 1e6)
         return INTEGRAL_OVERHEAD * gccsd + cholesky + SO_BASE_MB
@@ -177,26 +188,26 @@ def point_memory_mb(element: str, basis: str, cv: bool = False, so: bool = False
 
 
 def _config(spec: PointSpec):
-    from .axial.ln_oxide import LnConfig
-    return LnConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()})
+    from .axial.ln_diatomic import LnXConfig
+    return LnXConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()})
 
 
 def compute_point(spec: PointSpec) -> dict:
     """One axial point (SCF + CC, or the SO increment) as a JSON record; failures recorded."""
-    from .axial.ln_oxide import oxide_point, soc_increment
+    from .axial.ln_diatomic import diatomic_point, diatomic_soc_increment
     t0 = time.time()
     cfg = _config(spec)
     if spec.so:
-        so = soc_increment(spec.element, cfg, spec.r, spec.basis, freeze_f=spec.freeze_f,
-                           virtual_cutoff=SO_VIRTUAL_CUTOFF_HARTREE)
+        so = diatomic_soc_increment(spec.element, spec.partner, cfg, spec.r, spec.basis, freeze_f=spec.freeze_f,
+                                    virtual_cutoff=SO_VIRTUAL_CUTOFF_HARTREE)
         rec = {"status": "COMPLETED" if so.get("status") == "COMPLETED" else so.get("status", "FAILED"),
                "delta_so_hartree": (so.get("delta_so_hartree") or {}).get("ccsd(t)"),
                "delta_so_hf_hartree": (so.get("delta_so_hartree") or {}).get("hf"),
                "omega_twice": so.get("omega_twice")}
     else:
-        p = oxide_point(spec.element, cfg, spec.r, spec.basis, spec.methods, freeze_f=spec.freeze_f, cv=spec.cv,
-                        max_cycle=300)
-        ok = p.converged and p.cc_status == "CONVERGED"
+        p = diatomic_point(spec.element, spec.partner, cfg, spec.r, spec.basis, spec.methods,
+                           freeze_f=spec.freeze_f, cv=spec.cv, max_cycle=300)
+        ok = p.converged and (p.cc_status == "CONVERGED" or not spec.methods)
         rec = {"status": "COMPLETED" if ok else ("SCF_NOT_CONVERGED" if not p.converged else "CC_NOT_CONVERGED"),
                "e_scf": p.e_scf, "scf_converged": p.converged, "correlation": p.correlation,
                "cc_status": p.cc_status, "cc_diagnostics": p.cc_diagnostics, "s2": p.s2,
@@ -245,28 +256,76 @@ def f_arrangement_unique(cfg) -> bool:
     return count == 1
 
 
-def screen_charge(element: str, charge: int, cache: Path, fn) -> dict:
-    """Step 1-2 for one charge: screen records, candidates within the window, blocking
-    unconverged configurations."""
-    cfgs = screen_candidates(element, charge)
-    free = _run_points([PointSpec(element, asdict(c), R_SCREEN_ANGSTROM, "D") for c in cfgs], cache, fn)
-    recs = []
+def screen_distance(element: str, partner: str, cache: Path, fn) -> dict:
+    """Screen distance: frozen-f aDZ SCF scan (R_SCAN_ANGSTROM) of one neutral configuration
+    (6s^1 without 5d where possible), parabola through the lowest point and its neighbours,
+    rounded to the walk step."""
+    cfgs = screen_candidates(element, 0, partner)
+    ref = (next((c for c in cfgs if c.nd == 0 and c.ns == 1), None)
+           or next((c for c in cfgs if c.nd == 0), None) or cfgs[0])
+    specs = [PointSpec(element, asdict(ref), r, "D", methods=(), freeze_f=True, partner=partner)
+             for r in R_SCAN_ANGSTROM]
+    pts = {s_.r: float(rec["e_scf"]) for s_, rec in zip(specs, _run_points(specs, cache, fn))
+           if rec["status"] == "COMPLETED" and rec.get("e_scf") is not None}
+    if len(pts) < 3:
+        return {"status": "SCAN_FAILED", "r_screen": R_SCREEN_ANGSTROM, "reference": ref.label()}
+    rs = sorted(pts)
+    i = min(range(len(rs)), key=lambda j: pts[rs[j]])
+    r0 = rs[i]
+    status = "SCANNED"
+    if 0 < i < len(rs) - 1:
+        x = np.array(rs[i - 1:i + 2]) - r0
+        c = np.polyfit(x, [pts[r] for r in rs[i - 1:i + 2]], 2)
+        if c[0] > 0:
+            r0 = r0 - c[1] / (2 * c[0])
+    else:
+        status = "MINIMUM_AT_SCAN_EDGE"
+    r_screen = round(round(r0 / WALK_STEP_ANGSTROM) * WALK_STEP_ANGSTROM, 4)
+    return {"status": status, "r_screen": r_screen, "reference": ref.label(),
+            "points": {f"{r:.2f}": e for r, e in sorted(pts.items())}}
+
+
+def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O",
+                  r_screen: float = R_SCREEN_ANGSTROM) -> dict:
+    """Steps 1-2 for one charge: SCF of every configuration (free, frozen-f where the free SCF
+    slides 4f -> 5d or fails), the SCREEN_KEEP_PER_F lowest of each f count within
+    SCREEN_SCF_WINDOW_EV go to CCSD(T)/aDZ; candidates within the window; configurations that
+    converge nowhere block unless their SCF lies UNCONVERGED_SCF_MARGIN_EV above."""
+    cfgs = screen_candidates(element, charge, partner)
+
+    def spec(c, freeze, methods=("ccsd(t)",)):
+        return PointSpec(element, asdict(c), r_screen, "D", methods=methods, freeze_f=freeze, partner=partner)
+    free = _run_points([spec(c, False, ()) for c in cfgs], cache, fn)
+    scf = {}
     retry = []
     for c, rec in zip(cfgs, free):
         purity = min((rec.get("f_purity") or {}).values(), default=1.0)
         if rec["status"] != "COMPLETED" or purity < 0.8:
             retry.append(c)
         else:
-            recs.append((c, rec))
-    frozen = _run_points([PointSpec(element, asdict(c), R_SCREEN_ANGSTROM, "D", freeze_f=True) for c in retry],
-                         cache, fn)
-    recs += list(zip(retry, frozen))
+            scf[c.label()] = (c, False, float(rec["e_scf"]))
+    for c, rec in zip(retry, _run_points([spec(c, True, ()) for c in retry], cache, fn)):
+        if rec["status"] == "COMPLETED":
+            scf[c.label()] = (c, True, float(rec["e_scf"]))
+    no_scf = [c.label() for c in cfgs if c.label() not in scf]
+    by_f: dict[int, list] = {}
+    for c, freeze, e in scf.values():
+        by_f.setdefault(c.nf, []).append((e, c, freeze))
+    kept, pruned = [], []
+    for nf, items in sorted(by_f.items()):
+        items.sort(key=lambda t: t[0])
+        e_min = items[0][0]
+        for rank, (e, c, freeze) in enumerate(items):
+            if rank < SCREEN_KEEP_PER_F and (e - e_min) * H2EV <= SCREEN_SCF_WINDOW_EV:
+                kept.append((c, freeze))
+            else:
+                pruned.append({"label": c.label(), "scf_gap_in_f_count_ev": (e - e_min) * H2EV})
+    recs = list(zip([c for c, _ in kept], _run_points([spec(c, fr) for c, fr in kept], cache, fn)))
     ok = [(c, r) for c, r in recs if r["status"] == "COMPLETED"]
     if not ok:
-        return {"status": "NO_CONVERGED_CONFIGURATION", "n_screened": len(cfgs)}
+        return {"status": "NO_CONVERGED_CONFIGURATION", "n_screened": len(cfgs), "no_scf": no_scf}
     e0 = min(total(r) for _, r in ok)
-    scf_vals = [float(r["e_scf"]) for _, r in recs if r.get("e_scf") is not None and r.get("scf_converged")]
-    s0 = min(scf_vals) if scf_vals else None
+    s0 = min(e for _, _, e in scf.values())
     rows = []
     for c, r in recs:
         row = {"label": c.label(), "config": asdict(c), "status": r["status"], "scf_model": r.get("scf_model"),
@@ -275,15 +334,17 @@ def screen_charge(element: str, charge: int, cache: Path, fn) -> dict:
                "freeze_f": r["spec"]["freeze_f"]}
         if row["e_ccsd_t"] is not None:
             row["gap_ev"] = (row["e_ccsd_t"] - e0) * H2EV
-        if s0 is not None and r.get("e_scf") is not None and r.get("scf_converged"):
+        if r.get("e_scf") is not None and r.get("scf_converged"):
             row["scf_gap_ev"] = (float(r["e_scf"]) - s0) * H2EV
         rows.append(row)
     blocking = [row["label"] for row in rows if row["status"] != "COMPLETED"
                 and (row.get("scf_gap_ev") is None or row["scf_gap_ev"] < UNCONVERGED_SCF_MARGIN_EV)]
+    blocking += no_scf
     candidates = sorted((row for row in rows if row.get("gap_ev") is not None and row["gap_ev"] <= SCREEN_WINDOW_EV),
                         key=lambda row: row["gap_ev"])
     return {"status": "BLOCKED_UNCONVERGED" if blocking else "SCREENED", "rows": rows,
-            "candidates": candidates, "blocking": blocking, "n_screened": len(cfgs)}
+            "candidates": candidates, "blocking": blocking, "n_screened": len(cfgs),
+            "pruned_by_scf": pruned, "r_screen": r_screen}
 
 
 def quartic_minimum(points: Mapping[float, float], masses: tuple[float, float]) -> dict:
@@ -303,12 +364,14 @@ def quartic_minimum(points: Mapping[float, float], masses: tuple[float, float]) 
             "zpe_ev": float(0.5 * omega * H2EV), "r_grid": rs}
 
 
-def walk_minimum(element: str, row: Mapping[str, Any], cache: Path, fn, masses) -> dict:
-    """Step 4: aTZ downhill walk from R_SCREEN_ANGSTROM (five points around the lowest)."""
-    pts = {round(R_SCREEN_ANGSTROM + d * WALK_STEP_ANGSTROM, 4): None for d in (-2, -1, 0, 1, 2)}
+def walk_minimum(element: str, row: Mapping[str, Any], cache: Path, fn, masses, partner: str = "O",
+                 r_screen: float = R_SCREEN_ANGSTROM) -> dict:
+    """Step 4: aTZ downhill walk from the screen distance (five points around the lowest)."""
+    pts = {round(r_screen + d * WALK_STEP_ANGSTROM, 4): None for d in (-2, -1, 0, 1, 2)}
     for _ in range(WALK_MAX_STEPS):
         missing = [r for r, e in pts.items() if e is None]
-        for r, rec in zip(missing, _run_points([PointSpec(element, row["config"], r, "T", freeze_f=row["freeze_f"])
+        for r, rec in zip(missing, _run_points([PointSpec(element, row["config"], r, "T", freeze_f=row["freeze_f"],
+                                                          partner=partner)
                                                 for r in missing], cache, fn)):
             if rec["status"] != "COMPLETED":
                 raise RuntimeError(f"{row['label']} aTZ R={r:.4f}: {rec['status']}")
@@ -323,18 +386,20 @@ def walk_minimum(element: str, row: Mapping[str, Any], cache: Path, fn, masses) 
     return quartic_minimum(pts, masses)
 
 
-def so_spec(element: str, row: Mapping[str, Any], r: float) -> PointSpec:
-    return PointSpec(element, row["config"], round(r, 4), "D", methods=(), freeze_f=row["freeze_f"], so=True)
+def so_spec(element: str, row: Mapping[str, Any], r: float, partner: str = "O") -> PointSpec:
+    return PointSpec(element, row["config"], round(r, 4), "D", methods=(), freeze_f=row["freeze_f"], so=True,
+                     partner=partner)
 
 
-def state_energies(element: str, row: Mapping[str, Any], r_e: float, cache: Path, fn) -> dict:
+def state_energies(element: str, row: Mapping[str, Any], r_e: float, cache: Path, fn, partner: str = "O") -> dict:
     """Step 5 at R_e for one selected configuration."""
     r = round(r_e, 4)
-    tz_spec = PointSpec(element, row["config"], r, "T", freeze_f=row["freeze_f"])
-    qz_spec = PointSpec(element, row["config"], r, "Q", freeze_f=row["freeze_f"])
-    dz_spec = PointSpec(element, row["config"], r, "D", methods=("ccsd(t)", "ccsdt"), freeze_f=row["freeze_f"])
-    cv_spec = PointSpec(element, row["config"], r, "T", freeze_f=row["freeze_f"], cv=True)
-    specs = [tz_spec, dz_spec, so_spec(element, row, r)]
+    tz_spec = PointSpec(element, row["config"], r, "T", freeze_f=row["freeze_f"], partner=partner)
+    qz_spec = PointSpec(element, row["config"], r, "Q", freeze_f=row["freeze_f"], partner=partner)
+    dz_spec = PointSpec(element, row["config"], r, "D", methods=("ccsd(t)", "ccsdt"), freeze_f=row["freeze_f"],
+                        partner=partner)
+    cv_spec = PointSpec(element, row["config"], r, "T", freeze_f=row["freeze_f"], cv=True, partner=partner)
+    specs = [tz_spec, dz_spec, so_spec(element, row, r, partner)]
     # aQZ and the core-valence point only when they fit the per-point limit; otherwise the
     # CBS estimate is aTZ (bound: the DZ -> TZ change) and Delta_CV is missing (allowance).
     with_qz = qz_spec.reserve_mb() <= POINT_LIMIT_MB
@@ -344,7 +409,7 @@ def state_energies(element: str, row: Mapping[str, Any], r_e: float, cache: Path
     failed = [k for k, rec in recs.items() if rec["status"] != "COMPLETED"]
     if failed:
         return {"status": "POINTS_FAILED", "failed": failed}
-    tz, dz, so = recs[tz_spec.key()], recs[dz_spec.key()], recs[so_spec(element, row, r).key()]
+    tz, dz, so = recs[tz_spec.key()], recs[dz_spec.key()], recs[so_spec(element, row, r, partner).key()]
     out = {"status": "COMPLETED", "r_e": r, "e_tz": total(tz), "e_dz": total(dz),
            "delta_t": dz["correlation"]["ccsdt"] - dz["correlation"]["ccsd(t)"],
            "delta_so": float(so["delta_so_hartree"]), "omega_twice": so.get("omega_twice"),
@@ -363,10 +428,12 @@ def state_energies(element: str, row: Mapping[str, Any], r_e: float, cache: Path
     return out
 
 
-def select_charge(element: str, charge: int, screen: Mapping[str, Any], cache: Path, fn, masses) -> dict:
+def select_charge(element: str, charge: int, screen: Mapping[str, Any], cache: Path, fn, masses,
+                  partner: str = "O") -> dict:
     """Steps 3-4: lowest Omega among the candidates, aTZ minimum, competitor recheck."""
     cands = list(screen["candidates"])
-    sos = _run_points([so_spec(element, row, R_SCREEN_ANGSTROM) for row in cands], cache, fn)
+    r_screen = screen.get("r_screen", R_SCREEN_ANGSTROM)
+    sos = _run_points([so_spec(element, row, r_screen, partner) for row in cands], cache, fn)
     ranked = []
     for row, so in zip(cands, sos):
         if so["status"] != "COMPLETED":
@@ -376,14 +443,15 @@ def select_charge(element: str, charge: int, screen: Mapping[str, Any], cache: P
     ranked.sort(key=lambda row: row["e_screen_so"])
     selected, history = ranked[0], []
     for _ in range(2):
-        mn = walk_minimum(element, selected, cache, fn, masses)
+        mn = walk_minimum(element, selected, cache, fn, masses, partner, r_screen)
         history.append({"label": selected["label"], **mn})
         e_sel = mn["e_min"] + selected["delta_so_screen"]
         rivals = [row for row in ranked if row is not selected
                   and (row["e_screen_so"] - selected["e_screen_so"]) * H2EV <= COMPETITOR_RECHECK_EV]
         checks = []
         for row, rec in zip(rivals, _run_points([PointSpec(element, row["config"], round(mn["r_e"], 4), "T",
-                                                           freeze_f=row["freeze_f"]) for row in rivals], cache, fn)):
+                                                           freeze_f=row["freeze_f"], partner=partner)
+                                                 for row in rivals], cache, fn)):
             if rec["status"] != "COMPLETED":
                 return {"status": "COMPETITOR_FAILED", "config": row["label"], "reason": rec["status"]}
             checks.append({**row, "gap_tz_so_ev": (total(rec) + row["delta_so_screen"] - e_sel) * H2EV})
@@ -435,13 +503,14 @@ def assemble(neutral: Mapping[str, Any], anion: Mapping[str, Any], sel_n: Mappin
             "competitor_widening_ev": widen, "qz_computed": both_qz, "cv_computed": both_cv}
 
 
-def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec], dict] = compute_point) -> dict:
-    """The whole route for one LnO pair; writes route_b.json and returns the record."""
+def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec], dict] = compute_point,
+                partner: str = "O") -> dict:
+    """The whole route for one Ln-X pair; writes route_b.json and returns the record."""
     from pyscf.data.elements import COMMON_ISOTOPE_MASSES, charge as z_of
     output_dir = Path(output_dir)
     cache = output_dir / "points"
-    masses = (COMMON_ISOTOPE_MASSES[z_of(element)], COMMON_ISOTOPE_MASSES[z_of("O")])   # most abundant isotopes
-    record: dict[str, Any] = {"stage": "ROUTE_B_AXIAL_LN_OXIDE", "element": element,
+    masses = (COMMON_ISOTOPE_MASSES[z_of(element)], COMMON_ISOTOPE_MASSES[z_of(partner)])   # most abundant isotopes
+    record: dict[str, Any] = {"stage": "ROUTE_B_AXIAL_LN_DIATOMIC", "element": element, "partner": partner,
                               "policy": {"r_screen_angstrom": R_SCREEN_ANGSTROM, "screen_window_ev": SCREEN_WINDOW_EV,
                                          "competitor_recheck_ev": COMPETITOR_RECHECK_EV,
                                          "unconverged_scf_margin_ev": UNCONVERGED_SCF_MARGIN_EV},
@@ -453,21 +522,26 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         (output_dir / "route_b.json").write_text(json.dumps(record, indent=1, default=float))
         return record
 
+    print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan)", flush=True)
+    scan = screen_distance(element, partner, cache, point_fn)
+    record["screen_distance"] = scan
+    r_screen = scan["r_screen"]
+
     def chain(role: str, q: int) -> dict:
         """Screen, selection and R_e energies of one charge (the two charges run side by side)."""
-        print(f"[ROUTE B] {element}O {role}: f-configuration screen", flush=True)
-        out = {"screen": screen_charge(element, q, cache, point_fn)}
+        print(f"[ROUTE B] {element}{partner} {role}: configuration screen at R = {r_screen:.2f} A", flush=True)
+        out = {"screen": screen_charge(element, q, cache, point_fn, partner, r_screen)}
         if out["screen"]["status"] != "SCREENED":
             return {**out, "status": "UNRESOLVED",
                     "reason": f"screen: {out['screen'].get('blocking') or out['screen']['status']}"}
-        print(f"[ROUTE B] {element}O {role}: lowest Omega, aTZ minimum", flush=True)
-        out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses)
+        print(f"[ROUTE B] {element}{partner} {role}: lowest Omega, aTZ minimum", flush=True)
+        out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses, partner)
         if out["selection"]["status"] != "SELECTED":
             return {**out, "status": "UNRESOLVED", "reason": f"selection: {out['selection']['status']}"}
         sel = out["selection"]
-        print(f"[ROUTE B] {element}O {role}: {sel['selected']['label']} at R_e {sel['minimum']['r_e']:.4f} A "
+        print(f"[ROUTE B] {element}{partner} {role}: {sel['selected']['label']} at R_e {sel['minimum']['r_e']:.4f} A "
               f"(aQZ, Delta_T, Delta_CV, Delta_SO)", flush=True)
-        out["state"] = state_energies(element, sel["selected"], sel["minimum"]["r_e"], cache, point_fn)
+        out["state"] = state_energies(element, sel["selected"], sel["minimum"]["r_e"], cache, point_fn, partner)
         if out["state"]["status"] != "COMPLETED":
             return {**out, "status": "UNRESOLVED", "reason": f"R_e points: {out['state']}"}
         return {**out, "status": "COMPLETED"}
@@ -490,9 +564,9 @@ def final_verdict(route: Mapping[str, Any]) -> dict:
     if route.get("status") != "CLEARED":
         return {"outcome": "UNRESOLVED", "blocking": [f"route B: {route.get('reason')}"], "warnings": []}
     lo, hi = route["ea0_lower_ev"], route["ea0_upper_ev"]
-    warnings = [f"route B (axial determinants, lanthanide monoxide); competitor widening "
+    warnings = [f"route B (axial determinants, lanthanide diatomic); competitor widening "
                 f"{route['competitor_widening_ev']}"] if route.get("competitor_widening_ev") else \
-        ["route B (axial determinants, lanthanide monoxide)"]
+        ["route B (axial determinants, lanthanide diatomic)"]
     if hi < 0.0:
         return {"outcome": "UNBOUND", "blocking": [], "warnings": warnings,
                 "reason": "EA_0 interval below zero (route B)"}
