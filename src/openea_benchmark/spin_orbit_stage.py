@@ -100,6 +100,38 @@ def c2_space(space: Mapping) -> dict:
     return {**space, "inactive": merge(space["inactive"]), "ras2": merge(space["ras2"])}
 
 
+def spin_couplings(n_open: int, two_s: int) -> int:
+    """Spin eigenfunctions (CSFs) of total spin S = two_s/2 from n_open singly occupied orbitals."""
+    from math import comb
+    if two_s > n_open or (n_open - two_s) % 2:
+        return 0
+    k = (n_open - two_s) // 2
+    return comb(n_open, k) - (comb(n_open, k - 1) if k else 0)
+
+
+def csf_count(orbitals_per_irrep: Sequence[int], n_electrons: int, two_s: int, symmetry: int | None = None) -> int:
+    """CSFs of ``n_electrons`` in the active orbitals with spin S = two_s/2 (a CAS CI dimension).
+
+    ``orbitals_per_irrep``: (a, b) counts of C2 (b x b = a), or one count without symmetry.
+    ``symmetry``: 1 (a) or 2 (b) for C2, None for all configurations.  Configurations are
+    counted by occupation per orbital (0, 1, 2); the space symmetry is that of the singly
+    occupied b orbitals.  Verify 2026-12-01: Ag2- / Au2- (23 electrons in 8 a + 4 b orbitals)
+    have 8 / 4 doublet CSFs in a / b, and OpenMolcas rejected 6 roots in b."""
+    counts: dict[tuple[int, int, int], int] = {(0, 0, 0): 1}
+    for irrep, n_orb in enumerate(orbitals_per_irrep):
+        for _ in range(n_orb):
+            new: dict[tuple[int, int, int], int] = {}
+            for (ne, n_open, parity), c in counts.items():
+                for occ in (0, 1, 2):
+                    if ne + occ > n_electrons:
+                        continue
+                    key = (ne + occ, n_open + (occ == 1), parity ^ (irrep == 1 and occ == 1))
+                    new[key] = new.get(key, 0) + c
+            counts = new
+    return sum(c * spin_couplings(n_open, two_s) for (ne, n_open, parity), c in counts.items()
+               if ne == n_electrons and (symmetry is None or parity == symmetry - 1))
+
+
 def _molcas_head(atoms, r_angstrom, policy, angmom: bool) -> list[str]:
     # Group XY = C2 about the bond axis: both components of a Lambda > 0 state lie in
     # one symmetry (a: even Lambda, b: odd), so one state average treats them alike.

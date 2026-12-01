@@ -158,6 +158,12 @@ def atomic_multistate(*, element: str, charge: int, cc_by_spin: Mapping[int, flo
     spins = sorted({s for s in cc_by_spin if s <= max_two_s} | {s for s in (anchor - 2, anchor + 2)
                                                                    if 0 <= s <= max_two_s})
     roots = roots_per_spin(element, charge, spins, policy.max_roots, labels)
+    # At most the CSF count of each 2S block (no symmetry); empty blocks are left out.
+    from .spin_orbit_stage import csf_count
+    roots = {s: n for s, n in ((s, min(n, csf_count((space["active_orbitals"],), space["active_electrons"], s)))
+                               for s, n in roots.items()) if n > 0}
+    if anchor not in roots:
+        return {**rec, "status": "MULTISTATE_ANCHOR_BLOCK_EMPTY", "bracket_ev": None}
     rec.update(anchor_two_s=anchor, active_space=space, roots=roots)
     workdir = Path(workdir).resolve()
     so_policy = SpinOrbitStagePolicy(basis=policy.basis, molcas_memory_mb=policy.molcas_memory_mb)

@@ -31,8 +31,8 @@ import re
 from typing import Any, Sequence
 
 from .electronic_ea_stage import HARTREE_TO_EV
-from .spin_orbit_stage import (SpinOrbitStagePolicy, _molcas_head, _run_molcas, c2_space, full_valence_space,
-                               parse_rassi, parse_term_symbol)
+from .spin_orbit_stage import (SpinOrbitStagePolicy, _molcas_head, _run_molcas, c2_space, csf_count,
+                               full_valence_space, parse_rassi, parse_term_symbol)
 
 
 @dataclass(frozen=True)
@@ -121,8 +121,15 @@ def state_multistate_shift(*, atoms, r_angstrom, charge, symmetry_label, workdir
     norb = sum(space["ras2"])
     mults = spin_blocks(mult, space["active_electrons"], norb)
     ref_sym = 2 if lam % 2 else 1
-    blocks = [(m, sym, policy.roots_per_block) for m in mults for sym in (ref_sym, 3 - ref_sym)]
+    # Roots per block at most its CSF count (a nearly full shell has few: Ag2- 2B has 4);
+    # blocks without configurations are left out.
+    ras2_c2 = c2_space(space)["ras2"]
+    blocks = [(m, sym, n) for m in mults for sym in (ref_sym, 3 - ref_sym)
+              if (n := min(policy.roots_per_block, csf_count(ras2_c2, space["active_electrons"], m - 1, sym))) > 0]
     rec.update(active_space=space, blocks=blocks)
+    ref_block = next((k for k, (m, sym, _) in enumerate(blocks) if (m, sym) == (mult, ref_sym)), None)
+    if ref_block is None or blocks[ref_block][2] < (2 if lam > 0 else 1):
+        return {**rec, "status": "SOC_REFERENCE_BLOCK_TOO_SMALL", "delta_so_ev": None}
     text = _run_molcas(Path(workdir), multistate_input(atoms, r_angstrom, charge, space, blocks, policy),
                        SpinOrbitStagePolicy(basis=policy.basis, molcas_memory_mb=policy.molcas_memory_mb),
                        name="soc_ms")
@@ -130,9 +137,8 @@ def state_multistate_shift(*, atoms, r_angstrom, charge, symmetry_label, workdir
     n_sf = sum(n for _, _, n in blocks)
     if len(sf) != n_sf or not so:
         return {**rec, "status": "SOC_CALCULATION_FAILED", "delta_so_ev": None, "n_spin_free": len(sf)}
-    ref_block = blocks.index((mult, ref_sym, policy.roots_per_block))
     offset = sum(n for _, _, n in blocks[:ref_block])
-    block_e = sf[offset:offset + policy.roots_per_block]
+    block_e = sf[offset:offset + blocks[ref_block][2]]
     roots = reference_roots(block_e, lam, policy.degeneracy_tolerance_hartree)
     if roots is None:
         return {**rec, "status": "SOC_REFERENCE_NOT_IDENTIFIED", "delta_so_ev": None, "spin_free_hartree": sf}

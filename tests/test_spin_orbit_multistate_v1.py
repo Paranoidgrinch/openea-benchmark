@@ -53,7 +53,7 @@ def test_hund_case_c_widens_the_bound_instead_of_failing(monkeypatch, tmp_path):
         e = [-1.0 + 0.01 * k for k in range(n_per * n_blocks)]
         return e
     monkeypatch.setattr(ms, "_run_molcas", fake_molcas)
-    monkeypatch.setattr(ms, "full_valence_space", lambda atoms, charge: {"inactive": (5, 2, 2, 0), "ras2": (2, 1, 1, 0), "active_electrons": 3})
+    monkeypatch.setattr(ms, "full_valence_space", lambda atoms, charge: {"inactive": (5, 2, 2, 0), "ras2": (3, 2, 2, 1), "active_electrons": 7})
     monkeypatch.setattr(ms, "spin_blocks", lambda mult, ne, no: [mult])
     sf = [-1.0, -1.0] + [-0.9 + 0.01 * k for k in range(10)]
     monkeypatch.setattr(ms, "parse_rassi", lambda text: (sf, [-1.02, -1.02, -0.99]))
@@ -65,3 +65,30 @@ def test_hund_case_c_widens_the_bound_instead_of_failing(monkeypatch, tmp_path):
     assert rec["status"] == "CLEARED_HUND_CASE_C" and rec["delta_so_ev"] is not None
     expected = p.relative_bound * abs(rec["delta_so_ev"]) + 0.6 * p.mixing_gap_ev * 2.0
     assert abs(rec["bound_ev"] - expected) < 1e-9
+
+
+def test_csf_count_matches_molcas_and_weyl():
+    from math import comb
+    from openea_benchmark.spin_orbit_stage import csf_count
+    # Ag2- full valence: 23 electrons in 8 a + 4 b orbitals (OpenMolcas: 4 doublet CSFs in b)
+    assert (csf_count((8, 4), 23, 1, 1), csf_count((8, 4), 23, 1, 2)) == (8, 4)
+    # Weyl: (2S+1)/(n+1) C(n+1, N/2-S) C(n+1, N/2+S+1)
+    assert csf_count((6,), 6, 2) == 3 * comb(7, 2) * comb(7, 5) // 7 == 189
+    assert csf_count((2, 2), 4, 0, 1) + csf_count((2, 2), 4, 0, 2) == csf_count((4,), 4, 0) == 20
+
+
+def test_roots_capped_at_the_csf_count(monkeypatch, tmp_path):
+    """verify_v1 Ag2-/Au2- 2Sigmau+: 6 roots requested in a C2 block with 4 CSFs -> OpenMolcas input error."""
+    import openea_benchmark.spin_orbit_multistate as ms
+    inputs = []
+    monkeypatch.setattr(ms, "_run_molcas", lambda workdir, inp, policy, name: inputs.append(inp) or "text")
+    monkeypatch.setattr(ms, "full_valence_space",
+                        lambda atoms, charge: {"inactive": (10, 4, 4, 2), "ras2": (6, 2, 2, 2), "active_electrons": 23})
+    sf = [-1.0] + [-0.95 + 0.01 * k for k in range(9)]
+    monkeypatch.setattr(ms, "parse_rassi", lambda text: (sf, [-1.001, -1.001]))
+    monkeypatch.setattr(ms, "parse_so_weights", lambda text: {1: [(1, 0.5, 0.99)]})
+    rec = ms.state_multistate_shift(atoms=("Ag", "Ag"), r_angstrom=2.69, charge=-1, symmetry_label="2Sigmau+",
+                                    workdir=tmp_path)
+    assert rec["blocks"] == [(2, 1, 6), (2, 2, 4)]
+    assert "CIRoot\n4 4 1" in inputs[0] and "Nr of JobIph\n2 6 4" in inputs[0]
+    assert rec["status"] == "CLEARED" and rec["reference_states"] == [1]
