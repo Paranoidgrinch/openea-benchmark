@@ -29,7 +29,9 @@ def test_competition_clears_only_with_separated_intervals():
 def test_unresolved_competitor_needs_explicit_margin():
     near = _competition("anion", [entry("a", center=-1.0, lo=-1.0001, hi=-0.9999),
                                   entry("x", status="NOT_ELIGIBLE_REVIEW_NOT_CLEARED", sampled=-0.9999 + 0.5 * H)], 1.0)
-    assert near["status"] == "UNRESOLVED"
+    # within the margin: placed by the CC competitor layer, the selection goes on provisionally
+    assert near["status"] == "PENDING_MR_COMPETITORS" and near["selected_job_id"] == "a"
+    assert near["mr_pending"][0]["status"] == "COMPETITOR_BLOCK_CHECK_REQUIRED"
     far = _competition("anion", [entry("a", center=-1.0, lo=-1.0001, hi=-0.9999),
                                  entry("x", status="NOT_ELIGIBLE_REVIEW_NOT_CLEARED", sampled=-0.9999 + 3.0 * H)], 1.0)
     assert far["status"] == "CLEARED"
@@ -312,7 +314,7 @@ def test_bracket_floor_clears_candidate_below_margin():
     assert comp["status"] == "CLEARED"
     assert comp["excluded_by_margin"][0]["basis"] == "CONVEX_BRACKET_FLOOR"
     deep = {**shallow, "bracket_floor_hartree": -14.98}
-    assert _competition("neutral", [low, deep], 1.0)["status"] == "UNRESOLVED"
+    assert _competition("neutral", [low, deep], 1.0)["status"] == "PENDING_MR_COMPETITORS"
 
 
 def test_same_state_from_two_blocks_does_not_block():
@@ -356,9 +358,9 @@ def test_unresolved_branch_of_a_cleared_competitor_state_does_not_block():
     assert res["reference_sensitivity_ev"] == 0.0
     # A sampled point below the resolved branch: the unresolved branch may be lower, it blocks.
     below = {**ref_s, "lowest_sampled_hartree": -1.0 + 0.2 * H}
-    assert _competition("anion", [low, ref_f, below], 1.0)["status"] == "UNRESOLVED"
-    # Without a resolved sibling the margin rule applies as before.
-    assert _competition("anion", [low, ref_s], 1.0)["status"] == "UNRESOLVED"
+    assert _competition("anion", [low, ref_f, below], 1.0)["status"] == "PENDING_MR_COMPETITORS"
+    # Without a resolved sibling the margin rule applies as before (CC competitor check).
+    assert _competition("anion", [low, ref_s], 1.0)["status"] == "PENDING_MR_COMPETITORS"
 
 
 def test_reference_branch_without_any_converged_point_does_not_block():
@@ -370,7 +372,21 @@ def test_reference_branch_without_any_converged_point_does_not_block():
     assert res["status"] == "CLEARED" and res["empty_reference_branches"][0]["carried_by"] == "p__refF"
     # the carrying branch is reviewed as usual: below the selected margin it blocks
     close = {**ref_f, "equilibrium_status": "NOT_ELIGIBLE_REVIEW_NOT_CLEARED", "lowest_sampled_hartree": -1.0 + 0.1 * H}
-    assert _competition("anion", [low, close, empty], 1.0)["status"] == "UNRESOLVED"
+    assert _competition("anion", [low, close, empty], 1.0)["status"] == "PENDING_MR_COMPETITORS"
     # an empty job that is not a reference branch still blocks
     lone = {**empty, "branch_of": None}
     assert _competition("anion", [low, lone], 1.0)["status"] == "UNRESOLVED"
+
+
+
+def test_large_t1_marks_a_gradual_reference_breakdown():
+    """verify_v2 CoO 2Delta: T1 0.24, (T) 12 % of the correlation (below the triples limit)."""
+    from openea_benchmark.electronic_ea_stage import ElectronicEAStagePolicy, reference_collapse_evidence
+    policy = ElectronicEAStagePolicy()
+    sick = {"max_abs_t2_amplitude": 0.20, "triples_correction_hartree": -0.116, "ccsd_correlation_hartree": -0.970,
+            "t1_diagnostic": 0.237}
+    ev = reference_collapse_evidence(sick, policy)
+    assert ev is not None and ev["reasons"] == ["T1_DIAGNOSTIC"]
+    healthy = {**sick, "t1_diagnostic": 0.088, "triples_correction_hartree": -0.05}     # NiO, the largest selected
+    assert reference_collapse_evidence(healthy, policy) is None
+    assert reference_collapse_evidence({**sick, "t1_diagnostic": None}, policy) is None

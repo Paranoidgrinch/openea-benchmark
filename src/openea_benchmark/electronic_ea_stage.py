@@ -86,6 +86,12 @@ class ElectronicEAStagePolicy:
     # reference set stay below 0.35 / 0.14; collapsed C2 1Sigmag+ is 1.5 / 0.35.
     collapse_max_t2_amplitude: float = 1.0
     collapse_triples_fraction: float = 0.25
+    # Gradual breakdown (2026-12-01): verify_v2 CoO- 3Pi and CoO 2Delta competitors with T1 =
+    # 0.13-0.24 fell 0.8 eV along R through (T) (7 -> 12 % of the correlation energy) while
+    # their SCF rose, then jumped by 2 eV; they blocked the electronic EA at 0.8 eV above the
+    # selected states.  The 96 selected states of verify_v1/v2 and the reference set reach at
+    # most T1 = 0.088 (NiO).  A point at or above this T1 is not an energy of its state.
+    collapse_t1_diagnostic: float = 0.12
     # A collapsed candidate whose reference determinant (SCF) lies this far
     # above the lowest candidate's is not a ground-state competitor; closer
     # ones block D04 until a multireference treatment exists.
@@ -356,7 +362,7 @@ def anion_dissociation_channels(atoms: Sequence[str], fragments: Mapping[str, Ma
 
 # Policy fields that only classify existing points; kept out of the
 # refinement-point cache signature so adding them does not recompute points.
-_CLASSIFICATION_ONLY_FIELDS = ("collapse_max_t2_amplitude", "collapse_triples_fraction",
+_CLASSIFICATION_ONLY_FIELDS = ("collapse_max_t2_amplitude", "collapse_triples_fraction", "collapse_t1_diagnostic",
                                "collapsed_reference_scf_margin_ev", "atomic_multistate",
                                "atomic_multistate_method_ev", "unbound_atomic_anion_margin_ev")
 
@@ -371,10 +377,13 @@ def reference_collapse_evidence(record: Mapping[str, Any], policy: "ElectronicEA
         reasons.append("MAX_T2_AMPLITUDE")
     if fraction is not None and fraction >= policy.collapse_triples_fraction:
         reasons.append("TRIPLES_FRACTION")
+    t1 = record.get("t1_diagnostic")
+    if t1 is not None and t1 >= policy.collapse_t1_diagnostic:
+        reasons.append("T1_DIAGNOSTIC")
     if not reasons:
         return None
     return {"request_id": record.get("request_id"), "r_angstrom": record.get("r_angstrom"),
-            "max_abs_t2_amplitude": t2, "triples_fraction": fraction, "reasons": reasons}
+            "max_abs_t2_amplitude": t2, "triples_fraction": fraction, "t1_diagnostic": t1, "reasons": reasons}
 
 
 DUPLICATE_STATE_ENERGY_HARTREE = 1.0e-6
@@ -427,6 +436,10 @@ def resolved_branch_sibling(e: Mapping[str, Any], resolved: Sequence[Mapping[str
                 and s["energy_lower_hartree"] > lowest["energy_upper_hartree"]):
             return s
     return None
+
+
+COMPETITOR_CHECK_STATUS = "COMPETITOR_BLOCK_CHECK_REQUIRED"
+PENDING_COMPETITOR_STATUSES = ("MULTIREFERENCE_METHOD_REQUIRED", COMPETITOR_CHECK_STATUS)
 
 
 def _competition(label: str, entries: list[dict], margin_ev: float,
@@ -516,13 +529,24 @@ def _competition(label: str, entries: list[dict], margin_ev: float,
         if e["equilibrium_status"] != "RESOLVED" and gap_ev > margin_ev:
             excluded.append({"job_id": e["job_id"], "gap_ev": gap_ev, "basis": "LOWEST_SAMPLED_CCSD(T)_POINT"})
             continue
+        if e["equilibrium_status"] != "RESOLVED":
+            # An unresolved curve within the margin (minimum outside the grid, identity review of a
+            # reference branch not cleared, too few points: verify_v1 VO- 5Pi refS, verify_v2 CoO
+            # 6Delta refS 0.35 eV up with only two converged points) is placed by the coupled-
+            # cluster competitor layer like an MR-only candidate: EOM-CCSD block energies at its
+            # R and the selected state's R, one reference per (charge, 2S+1, irrep) block,
+            # independent of which ROHF solution Stage 3 reached (2026-12-01).
+            blocking.append({"job_id": e["job_id"], "gap_ev": gap_ev, "status": COMPETITOR_CHECK_STATUS,
+                             "equilibrium_status": e["equilibrium_status"],
+                             "scf_lowest_r_angstrom": e.get("scf_lowest_r_angstrom")})
+            continue
         blocking.append({"job_id": e["job_id"], "gap_ev": gap_ev, "status": e["equilibrium_status"]})
     # Candidates that only a multireference method can place (collapsed CCSD(T), SCF-only
     # evidence) do not stop the selection: the lowest resolved state is selected
     # provisionally and they go to the MR competitor layer (verify_v1 Li2-: 2Sigmag+ and
     # 4Piu collapse at large R, SCF gaps 1.0/1.4 eV).  The final verdict stays open
     # until that layer excludes them or computes their term gaps.
-    mr_pending = [b for b in blocking if b.get("status") == "MULTIREFERENCE_METHOD_REQUIRED"]
+    mr_pending = [b for b in blocking if b.get("status") in PENDING_COMPETITOR_STATUSES]
     if blocking and len(mr_pending) == len(blocking):
         status = "PENDING_MR_COMPETITORS"
     else:
