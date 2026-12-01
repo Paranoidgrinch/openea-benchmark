@@ -368,15 +368,35 @@ CPU_GATE_RAMP_S = 60.0   # a task admitted this recently may still be starting u
 CPU_GATE_HEAD_POLL_S = 0.25
 
 
-def cpu_gate_admits(load: float, ncpu: int, held: int, threads: int, frac: float, ramping: int = 0) -> bool:
+# Committed threads of all admitted, still running tasks may exceed the (logical) cores at most
+# this much.  The measured load alone admitted tasks while others were in serial phases (SCF
+# set-up, I/O); when all of them went parallel 22 tasks x 10 threads ran on 40 physical / 80
+# logical cores (2026-12-01, load 220; OpenMP barriers wait for descheduled threads).  1.25 (user
+# decision 2026-12-01): about 10 tasks of 10 threads.  OPENEA_THREAD_OVERCOMMIT overrides.
+THREAD_OVERCOMMIT_ENV = "OPENEA_THREAD_OVERCOMMIT"
+DEFAULT_THREAD_OVERCOMMIT = 1.25
+
+
+def cpu_gate_admits(load: float, ncpu: int, held: int, threads: int, frac: float, ramping: int = 0,
+                    running: int = 0, overcommit: float | None = None) -> bool:
     """Admission rule of the CPU gate (pure, for tests).
 
     ``load`` is the measured number of busy cores, ``ramping`` the number of our tasks admitted
     within the last ``CPU_GATE_RAMP_S`` that still run (counted with their full threads, since
-    a starting task does not use its cores yet)."""
+    a starting task does not use its cores yet), ``running`` all admitted tasks that still run:
+    their committed threads stay below ``overcommit`` x the cores."""
     if frac <= 0.0 or held == 0:
         return True
+    if overcommit is not None and overcommit > 0.0 and (running + 1) * threads > overcommit * ncpu:
+        return False
     return load + (ramping + 1) * threads <= frac * ncpu
+
+
+def _thread_overcommit() -> float:
+    try:
+        return float(os.environ.get(THREAD_OVERCOMMIT_ENV, DEFAULT_THREAD_OVERCOMMIT))
+    except ValueError:
+        return DEFAULT_THREAD_OVERCOMMIT
 
 
 CPU_BUSY_SAMPLE_S = 2.0
@@ -489,15 +509,18 @@ def _wait_for_cpu(handle) -> None:
                 open(os.path.join(_SLOT_DIR, "cpuqueue.lock"), "a+") as queue_fh:
             fcntl.flock(gate, fcntl.LOCK_EX)
             now = time.time()
-            recent = [(p, t) for p, t in _read_entries(gate)   # "<slot path> <admission time>"
-                      if now - t < CPU_GATE_RAMP_S and p != handle.name and _still_held(p)]
+            # "<slot path> <admission time>" of every admitted task that still runs (removed at
+            # its end by _leave_cpu_gate; entries of dead tasks drop out via _still_held)
+            admitted = [(p, t) for p, t in _read_entries(gate) if p != handle.name and _still_held(p)]
+            recent = [(p, t) for p, t in admitted if now - t < CPU_GATE_RAMP_S]
             queue, first = cpu_queue_update(_read_entries(queue_fh), handle.name, now,
                                             registered=registered, alive=_still_held)
             registered = True
             held = _held_slots(handle.name)
             load = _machine_load()
-            if first and cpu_gate_admits(load, ncpu, held, _THREADS, frac, ramping=len(recent)):
-                _write_entries(gate, recent + [(handle.name, now)])
+            if first and cpu_gate_admits(load, ncpu, held, _THREADS, frac, ramping=len(recent),
+                                         running=len(admitted), overcommit=_thread_overcommit()):
+                _write_entries(gate, admitted + [(handle.name, now)])
                 _write_entries(queue_fh, queue[1:])
                 return
             _write_entries(queue_fh, queue)
@@ -507,7 +530,8 @@ def _wait_for_cpu(handle) -> None:
         if not announced:
             # Behind others in the queue the load is not the reason to wait (2026-10-26: the
             # "load 38 + 1 x 10 > 96" lines of a cache replay looked like a stuck gate).
-            reason = (f"busy {load:.0f} + {len(recent) + 1} x {_THREADS} threads > {frac:g} x {ncpu} cores"
+            reason = (f"busy {load:.0f} + {len(recent) + 1} x {_THREADS} threads > {frac:g} x {ncpu} cores "
+                      f"or {len(admitted) + 1} x {_THREADS} committed threads > {_thread_overcommit():g} x {ncpu}"
                       if first else f"position {position + 1} in the queue")
             print(f"[CPU GATE] pid {os.getpid()} waiting: {reason} ({held} slots held, {len(queue)} in queue)",
                   flush=True)

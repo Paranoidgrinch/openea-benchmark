@@ -531,3 +531,11 @@ def test_big_task_waits_for_its_turn_before_taking_a_group_slot(tmp_path, monkey
     assert inside.is_set() and not t.is_alive()
     with point_pool.big_task_slot(10.0):   # small task: no bigmem lock taken
         assert getattr(point_pool._LOCAL, "big", None) is None
+
+
+def test_cpu_gate_caps_committed_threads_of_running_tasks():
+    from openea_benchmark.point_pool import cpu_gate_admits
+    # measured load low (others in serial phases), but 15 admitted tasks x 10 threads already
+    assert cpu_gate_admits(load=20.0, ncpu=80, held=15, threads=10, frac=1.0, running=15, overcommit=2.0)
+    assert not cpu_gate_admits(load=20.0, ncpu=80, held=16, threads=10, frac=1.0, running=16, overcommit=2.0)
+    assert cpu_gate_admits(load=20.0, ncpu=80, held=16, threads=10, frac=1.0, running=16, overcommit=None)

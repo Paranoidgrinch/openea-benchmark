@@ -19,6 +19,9 @@ mkdir -p "runs/$RUN" "$OUTPUT"
 export PYSCF_TMPDIR="${PYSCF_TMPDIR:-/scratch/$USER/openea_pyscf}" && mkdir -p "$PYSCF_TMPDIR"
 export PYTHONUNBUFFERED=1  # logs show progress immediately
 export OMP_NUM_THREADS="$THREADS" OPENBLAS_NUM_THREADS="$THREADS" MKL_NUM_THREADS="$THREADS"
+# Waiting OpenMP threads sleep instead of spinning (CCpy built with OpenMP: spinning threads of
+# tasks in serial phases kept the load at 2.7x the cores on 2026-12-01).
+export OMP_WAIT_POLICY=PASSIVE
 nice -n 19 .venv/bin/python -m openea_benchmark.workflow --atoms "$A" "$B" \
   --output "$OUTPUT" --threads "$THREADS" --cbs-memory-mb "${CBS_MEMORY_MB:-48000}" \
   --point-workers "$POINT_WORKERS" --core-slots "$CORE_SLOTS" --core-slots-dir runs/core_slots \
