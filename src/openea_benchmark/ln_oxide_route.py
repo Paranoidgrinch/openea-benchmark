@@ -1,12 +1,15 @@
-"""Route B in the workflow: lanthanide monoxides with an open 4f shell (axial determinants).
+"""Route B in the workflow: lanthanides with an open 4f shell (axial determinants).
 
-Which molecules (``route_b_element``): LnO with Ln = Ce ... Yb.  Every such pair has ionic
-configurations Ln^(2-q)+ O^2- with an open 4f shell.  Real-orbital determinants represent a
-Hund f^n term only for n in {0, 1, 6, 7, 8, 13, 14}, and the Stage-3 chain cannot rank the
-f arrangements; complex (L_z-adapted) determinants represent the maximum-M_L component of
-every f^n term as one determinant (``axial``).  La and Lu (no open f) stay on the standard
-route.  Other Ln compounds and the actinides fail closed (ROUTE_B_NOT_AVAILABLE): the ionic
-closed-shell model of ``axial.ln_oxide`` is specific to O^2-.
+Which molecules (``route_b_pair``): Ln = Ce ... Yb with a main-group partner that the ionic
+model Ln^(v+q)+ X^v- covers (``axial.ln_diatomic.PARTNER_ACCEPTS``: H, F, Cl, Br; O, S, Se;
+N, P, As).  Real-orbital determinants represent a Hund f^n term only for n in
+{0, 1, 6, 7, 8, 13, 14}, and the Stage-3 chain cannot rank the f arrangements; complex
+(L_z-adapted) determinants represent the maximum-M_L component of every f^n term as one
+determinant (``axial``).  La and Lu (no open f) stay on the standard route.  Other pairs with
+an open f shell (actinides, two open shells, electropositive or covalent partners) fail closed
+(ROUTE_B_NOT_AVAILABLE).  The steps below were developed on the monoxides (screen distance
+R_SCREEN_ANGSTROM); for other partners the screen distance comes from a frozen-f SCF scan
+(``screen_distance``) and the configurations from a SCF pre-screen (``screen_charge``).
 
 Per charge q (0, -1), all CCSD(T) frozen core, X2C-1e, axial m blocks:
 

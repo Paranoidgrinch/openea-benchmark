@@ -385,7 +385,7 @@ def _run_symmetry_auto(args) -> int:
         return 2
     from .ln_oxide_route import route_b_pair, route_b_unavailable
     gap = route_b_unavailable(atom_a, atom_b)
-    if gap:  # open f shell outside the lanthanide-monoxide model: fail closed before computing
+    if gap:  # open f shell outside the route-B ionic model (route_b_pair): fail closed before computing
         verdict = {"system": f"{atom_a}{atom_b}",
                    "final_verdict": {"outcome": "UNRESOLVED", "warnings": [], "blocking": [gap]}}
         _write_json(args.output / f"{atom_a}{atom_b}" / "final_verdict.json", verdict)
