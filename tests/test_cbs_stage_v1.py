@@ -443,3 +443,27 @@ def test_large_diffuse_step_computes_the_t_aug_step(tmp_path, monkeypatch):
     assert dc["delta1_ev"] == pytest.approx(0.0005 / H) and dc["delta2_ev"] == pytest.approx(0.0001 / H)
     assert dc["residual_estimate_ev"] == pytest.approx(0.25 * 0.0001 / H)
     assert res["cbs"]["diffuse_correction_ev"] == pytest.approx(0.0006 / H)
+
+
+def test_v4_recomputes_only_seed_branch_scf_failures_cached_under_v3(tmp_path):
+    """SOSCF_V4 added the level-shift rescue to seed-continuous branches only: their cached SCF
+    failures are recomputed, failures of other branches cached under V3 are kept."""
+    import json
+    from dataclasses import replace as dc_replace
+    from openea_benchmark.adaptive.stage3_execution import SEED_CONTINUOUS_BRANCH
+    from openea_benchmark.electronic_ea_stage import cached_point_runner
+    calls = []
+
+    def backend(req, settings):
+        calls.append(req.request_id)
+        return _empty_result(req, PointExecutionStatus.SCF_NOT_CONVERGED)
+
+    runner = cached_point_runner(tmp_path, "sig", backend)
+    for branch, expected_calls in ((SEED_CONTINUOUS_BRANCH, 2), (None, 1)):
+        calls.clear()
+        req = dc_replace(request("A", -1, 0), reference_branch=branch, request_id=f"B_{branch}")
+        runner(req, Stage3ExecutionSettings())
+        path = next(p for p in tmp_path.glob("*.json") if json.loads(p.read_text())["request_id"] == req.request_id)
+        path.write_text(json.dumps({**json.loads(path.read_text()), "scf_rescue_policy": "SOSCF_V3"}))
+        runner(req, Stage3ExecutionSettings())
+        assert len(calls) == expected_calls

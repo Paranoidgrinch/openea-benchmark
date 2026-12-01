@@ -155,8 +155,10 @@ _RESCUABLE_SCF_STATUSES = frozenset({PointExecutionStatus.SCF_NOT_CONVERGED.valu
 def _rescue_policy_affects(cached: Mapping[str, Any]) -> bool:
     """A cached point whose outcome a newer SCF rescue policy can change."""
     result = cached["result"]
+    seed_branch = cached["request"].get("reference_branch") == SEED_CONTINUOUS_BRANCH
     if result["status"] in _RESCUABLE_SCF_STATUSES:
-        return True
+        # V4 changed the seed-continuous branches only (level-shift rescue).
+        return seed_branch or cached.get("scf_rescue_policy") != "SOSCF_V3"
     # SOSCF_V1/V2 rescued seed-continuous points onto the other reference branch.
     return (cached["request"].get("reference_branch") == SEED_CONTINUOUS_BRANCH
             and SCF_SOSCF_RESCUE_WARNING in (result.get("reference_warnings") or ()))

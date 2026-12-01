@@ -64,3 +64,77 @@ def test_seed_branch_is_never_rescued_onto_another_branch():
     mf = FakeSCF(False, True)
     assert _scf_kernel_with_rescue(mf, None, Stage3ExecutionSettings(), allow_rescue=False) is False
     assert mf.soscf_starts == [] and not mf.converged
+
+
+def _oh_seed(tmp_path, occupation, name):
+    """ROHF OH checkpoint (6-31G, C2v) with the given irrep occupation."""
+    from pyscf import gto, scf
+    mol = gto.M(atom="O 0 0 0; H 0 0 0.97", basis="6-31g", spin=1, symmetry="C2v", verbose=0)
+    mf = scf.ROHF(mol)
+    mf.irrep_nelec = occupation
+    mf.chkfile = str(tmp_path / f"{name}.chk")
+    mf.kernel()
+    assert mf.converged
+    return mf.chkfile
+
+
+PI = {"A1": (3, 3), "B1": (1, 1), "B2": (1, 0)}       # X 2Pi: 3sigma2 1pi3
+SIGMA = {"A1": (3, 2), "B1": (1, 1), "B2": (1, 1)}    # 2Sigma+: 3sigma1 1pi4
+
+
+def _target(occupation):
+    from pyscf import gto, scf
+    mol = gto.M(atom="O 0 0 0; H 0 0 0.97", basis="aug-cc-pvdz", spin=1, symmetry="C2v", verbose=0)
+    mf = scf.ROHF(mol)
+    mf.irrep_nelec = occupation
+    mf.conv_tol, mf.conv_tol_grad, mf.max_cycle = 1e-10, 1e-7, 100
+    return mol, mf
+
+
+def test_seed_branch_level_shift_rescue_converges_on_the_seed_branch(tmp_path):
+    """Seed-continuous rescue (V4): level-shifted DIIS from the projected seed density."""
+    from pyscf import scf
+    from openea_benchmark.adaptive.stage3_execution import _seed_branch_level_shift_rescue
+    chk = _oh_seed(tmp_path, PI, "pi")
+    mol, plain = _target(PI)
+    plain.kernel(dm0=scf.rohf.init_guess_by_chkfile(mol, chk, project=True))
+    mol, mf = _target(PI)
+    ok, overlap = _seed_branch_level_shift_rescue(mf, mol, scf.rohf.init_guess_by_chkfile(mol, chk, project=True), chk)
+    assert ok and mf.converged and overlap > 0.99 and mf.level_shift == 0.0
+    assert abs(mf.e_tot - plain.e_tot) < 1e-8
+
+
+def test_seed_branch_level_shift_rescue_rejects_another_branch(tmp_path):
+    """A seed of another occupation (2Sigma+ seed, 2Pi block): the result does not span the
+    seed's occupied space, so it is not accepted as the seed branch."""
+    from pyscf import scf
+    from openea_benchmark.adaptive.stage3_execution import _seed_branch_level_shift_rescue
+    chk = _oh_seed(tmp_path, SIGMA, "sigma")
+    mol, mf = _target(PI)
+    ok, overlap = _seed_branch_level_shift_rescue(mf, mol, scf.rohf.init_guess_by_chkfile(mol, chk, project=True), chk)
+    assert not ok and not mf.converged and overlap is not None and overlap < 0.95
+
+
+def test_seed_branch_point_records_the_level_shift_rescue(tmp_path, monkeypatch):
+    """End to end through the point body: a seed-continuous point whose DIIS fails is
+    converged by the level-shift rescue, recorded as a warning, and correlated."""
+    import sys
+    from dataclasses import replace
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_reference_branches_v1 import request as base
+    import openea_benchmark.adaptive.stage3_execution as ex
+    chk = _oh_seed(tmp_path, PI, "pi")
+    req = replace(base(0, 0.97, job="X"), atoms=("O", "H"), system="OH", charge=0, spin_2s=1, scf_reference="ROHF",
+                  basis="aug-cc-pvdz", basis_by_element=None, point_group="C2v",
+                  irrep_nelec={k: list(v) for k, v in PI.items()}, source_checkpoint_path=chk,
+                  reference_branch=ex.SEED_CONTINUOUS_BRANCH)
+
+    def stalled(mf, dm0, settings, allow_rescue=True):
+        mf.converged = False
+        return False
+    monkeypatch.setattr(ex, "_scf_kernel_with_rescue", stalled)
+    res = ex._run_stage3_point_pyscf_body(req, ex.Stage3ExecutionSettings(frozen_core=True, checkpoint_project=True,
+                                                                         verbose=0))
+    assert res.status is ex.PointExecutionStatus.COMPLETED, res
+    assert ex.SCF_LEVEL_SHIFT_RESCUE_WARNING in res.reference_warnings

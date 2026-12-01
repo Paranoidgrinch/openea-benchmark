@@ -78,7 +78,16 @@ SCF_START_MODES = ("DIIS", "PROJECTED_SOSCF")
 # Version tag of the SCF rescue; cached SCF failures without it are retried.
 # V2: the rescue also runs in every internal-stability following step.
 # V3: no rescue on seed-continuous reference branches.
-SCF_RESCUE_POLICY = "SOSCF_V3"
+# V4: seed-continuous branches get the level-shift rescue (``_seed_branch_level_shift_rescue``).
+SCF_RESCUE_POLICY = "SOSCF_V4"
+SCF_LEVEL_SHIFT_RESCUE_WARNING = "SCF_CONVERGED_BY_LEVEL_SHIFT_RESCUE"
+SCF_LEVEL_SHIFT_LEFT_BRANCH_WARNING = "SCF_LEVEL_SHIFT_RESCUE_LEFT_SEED_BRANCH"
+# Level shift (Eh) of the seed-branch rescue: raises the virtual orbitals during the
+# iterations only (PySCF's final check uses the unshifted Fock matrix).
+SCF_RESCUE_LEVEL_SHIFT_HARTREE = 0.3
+# A rescued seed-branch reference must span the seed's occupied space: smallest cosine of
+# the principal angles per spin, the CONTINUOUS threshold of the branch-continuity review.
+SEED_BRANCH_MIN_OCCUPIED_OVERLAP = 0.95
 # Orbital-gradient threshold of the rescue only.  Second-order SCF can stall at
 # a numerical gradient floor (~1e-6 with diffuse bases) while the energy is
 # stationary to 1e-13; the energy error is quadratic in the gradient (~1e-12 Eh).
@@ -532,6 +541,58 @@ def _scf_kernel_with_rescue(mf: Any, dm0: Any, settings: Stage3ExecutionSettings
     return True
 
 
+def seed_occupied_overlap(mf: Any, mol: Any, checkpoint: str) -> float | None:
+    """Smallest cosine of the principal angles between the occupied orbitals of ``mf`` and
+    those of the (restricted) seed checkpoint projected into ``mol``'s basis, over both spins
+    (alpha: occupation > 0.5, beta: > 1.5).  None for an unrestricted seed."""
+    import numpy as np
+    from pyscf import scf
+    from pyscf.lib import chkfile
+    seed = chkfile.load(checkpoint, "scf")
+    mo0, occ0 = np.asarray(seed["mo_coeff"]), np.asarray(seed["mo_occ"])
+    if mo0.ndim != 2 or occ0.ndim != 1:
+        return None
+    proj = scf.addons.project_mo_nr2nr(chkfile.load_mol(checkpoint), mo0, mol)
+    s = mol.intor_symmetric("int1e_ovlp")
+    mo, occ = np.asarray(mf.mo_coeff), np.asarray(mf.mo_occ)
+    worst = 1.0
+    for threshold in (0.5, 1.5):
+        a, b = proj[:, occ0 > threshold], mo[:, occ > threshold]
+        if a.shape[1] != b.shape[1]:
+            return 0.0
+        if not a.shape[1]:
+            continue
+        w, v = np.linalg.eigh(a.T @ s @ a)   # orthonormalize the projected seed orbitals
+        a = a @ (v / np.sqrt(w)) @ v.T
+        worst = min(worst, float(np.linalg.svd(a.T @ s @ b, compute_uv=False).min()))
+    return worst
+
+
+def _seed_branch_level_shift_rescue(mf: Any, mol: Any, dm0: Any, checkpoint: str) -> tuple[bool, float | None]:
+    """Rescue of a seed-continuous reference: DIIS again from the seed density with a level shift.
+
+    The shift keeps occupied and virtual orbitals apart while the iteration runs, so it stays
+    near its start instead of oscillating; the converged orbitals are a stationary point of the
+    unshifted energy.  CrS- 6Sigma+ aug-cc-pV5Z from def2-TZVPPD (2026-12-01): DIIS not converged
+    in 100 cycles, shifted DIIS 28 cycles, energy equal to projected SOSCF to 1e-8 Eh, occupied
+    overlap with the seed 0.999 (verify_v2 CrO-, MnO-, MoO- anion CBS points failed by DIIS
+    twice).  Unlike SOSCF it does not follow a negative Hessian direction off a saddle point,
+    and a result outside the seed's occupied space (another branch) is not used: returns
+    (converged on the seed branch, overlap)."""
+    mf.level_shift = SCF_RESCUE_LEVEL_SHIFT_HARTREE
+    try:
+        mf.kernel(dm0=dm0)
+    finally:
+        mf.level_shift = 0.0
+    if not mf.converged:
+        return False, None
+    overlap = seed_occupied_overlap(mf, mol, checkpoint)
+    if overlap is not None and overlap < SEED_BRANCH_MIN_OCCUPIED_OVERLAP:
+        mf.converged = False
+        return False, overlap
+    return True, overlap
+
+
 # Level shift (Eh, per electron of the occupation) that keeps the projected occupied orbitals
 # below every other orbital when the orbital set of the larger basis is completed.
 PROJECTED_OCCUPIED_SHIFT_HARTREE = 100.0
@@ -718,6 +779,9 @@ def _run_stage3_point_pyscf_body(
         scf_rescued = False
     else:
         scf_rescued = _scf_kernel_with_rescue(mf, dm0, settings, allow_rescue=not seed_branch)
+    shift_rescue = None
+    if seed_branch and not projected_start and not mf.converged:
+        shift_rescue = _seed_branch_level_shift_rescue(mf, mol, dm0, request.source_checkpoint_path)
     start_energy = float(mf.e_tot) if mf.e_tot is not None else None
 
     # D02: optionally follow internal instabilities within the same reference
@@ -754,6 +818,9 @@ def _run_stage3_point_pyscf_body(
     following_lowering = None
     if scf_rescued:
         warnings.append(SCF_SOSCF_RESCUE_WARNING)
+    if shift_rescue is not None:
+        warnings.append(SCF_LEVEL_SHIFT_RESCUE_WARNING if shift_rescue[0] else SCF_LEVEL_SHIFT_LEFT_BRANCH_WARNING
+                        if shift_rescue[1] is not None else "SCF_LEVEL_SHIFT_RESCUE_NOT_CONVERGED")
     if projected_start:
         warnings.append(SCF_PROJECTED_SOSCF_WARNING)
     if following_steps:
