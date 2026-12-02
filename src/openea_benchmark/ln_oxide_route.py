@@ -1,13 +1,16 @@
-"""Route B in the workflow: lanthanides with an open 4f shell (axial determinants).
+"""Route B in the workflow: lanthanides and actinides with an open f shell (axial determinants).
 
-Which molecules (``route_b_pair``): Ln = Ce ... Yb with a main-group partner that the ionic
-model Ln^(v+q)+ X^v- covers (``axial.ln_diatomic.PARTNER_ACCEPTS``: H, F, Cl, Br; O, S, Se;
-N, P, As).  Real-orbital determinants represent a Hund f^n term only for n in
+Which molecules (``route_b_pair``): Ln = Ce ... Yb and An = Pa ... Lr with a main-group partner
+that the ionic model M^(v+q)+ X^v- covers (``axial.ln_diatomic.PARTNER_ACCEPTS``: H, F, Cl, Br;
+O, S, Se; N, P, As).  Real-orbital determinants represent a Hund f^n term only for n in
 {0, 1, 6, 7, 8, 13, 14}, and the Stage-3 chain cannot rank the f arrangements; complex
 (L_z-adapted) determinants represent the maximum-M_L component of every f^n term as one
-determinant (``axial``).  La and Lu (no open f) stay on the standard route.  Other pairs with
-an open f shell (actinides, two open shells, electropositive or covalent partners) fail closed
-(ROUTE_B_NOT_AVAILABLE).  The steps below were developed on the monoxides (screen distance
+determinant (``axial``).  La, Lu, Ac and Th (no open f in the ground configurations of their
+ions) stay on the standard route.  Actinides (2026-12-02) use the same steps with the [Rn]
+core and 5f / 7s / 6d (``axial.ln_diatomic.F_SERIES``).  Other pairs with an open f shell
+(two open shells, electropositive or covalent partners) fail closed (ROUTE_B_NOT_AVAILABLE).
+Below, Ln stands for either series (4f 6s 5d of a lanthanide = 5f 7s 6d of an actinide).
+The steps below were developed on the monoxides (screen distance
 R_SCREEN_ANGSTROM); for other partners the screen distance comes from a frozen-f SCF scan
 (``screen_distance``) and the configurations from a SCF pre-screen (``screen_charge``).
 
@@ -60,6 +63,8 @@ CM1_PER_HARTREE = 219474.6313632
 ROUTE_B_LANTHANIDES = ("Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb")
 LANTHANIDES_ALL = ("La",) + ROUTE_B_LANTHANIDES + ("Lu",)
 ACTINIDES = ("Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr")
+ROUTE_B_ACTINIDES = ACTINIDES[2:]
+ROUTE_B_ELEMENTS = ROUTE_B_LANTHANIDES + ROUTE_B_ACTINIDES
 
 R_SCREEN_ANGSTROM = 1.82          # LnO screen distance; the aTZ walk finds R_e from here
 # Ln-X beyond the monoxides (2026-12-01): the screen distance comes from a frozen-f aDZ SCF scan of
@@ -89,17 +94,17 @@ POINT_LIMIT_MB = 210000          # same per-point limit as the post-CC layer
 
 
 def route_b_pair(atom_a: str, atom_b: str) -> tuple[str, str] | None:
-    """(lanthanide, partner) of a pair Route B treats: Ce-Yb with an electronegative main-group
-    partner of the ionic model (``axial.ln_diatomic.PARTNER_ACCEPTS``), else None."""
+    """(f element, partner) of a pair Route B treats: Ce-Yb or Pa-Lr with an electronegative
+    main-group partner of the ionic model (``axial.ln_diatomic.PARTNER_ACCEPTS``), else None."""
     from .axial.ln_diatomic import PARTNER_ACCEPTS
     for ln, x in ((atom_a, atom_b), (atom_b, atom_a)):
-        if ln in ROUTE_B_LANTHANIDES and x in PARTNER_ACCEPTS:
+        if ln in ROUTE_B_ELEMENTS and x in PARTNER_ACCEPTS:
             return ln, x
     return None
 
 
 def route_b_element(atom_a: str, atom_b: str) -> str | None:
-    """The lanthanide of a pair Route B treats, else None."""
+    """The f element of a pair Route B treats, else None."""
     pair = route_b_pair(atom_a, atom_b)
     return None if pair is None else pair[0]
 
@@ -107,12 +112,12 @@ def route_b_element(atom_a: str, atom_b: str) -> str | None:
 def route_b_unavailable(atom_a: str, atom_b: str) -> str | None:
     """Reason why an open-f pair cannot run on any route yet (None: not such a pair)."""
     pair = {atom_a, atom_b}
-    open_f = [el for el in pair if el in ROUTE_B_LANTHANIDES or (el in ACTINIDES and el not in ("Ac", "Th"))]
+    open_f = [el for el in pair if el in ROUTE_B_ELEMENTS]
     if not open_f or route_b_pair(atom_a, atom_b):
         return None
     from .axial.ln_diatomic import PARTNER_ACCEPTS
-    return (f"ROUTE_B_NOT_AVAILABLE: open-f element {open_f[0]}: route B covers lanthanides with "
-            f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model); not yet actinides, two open shells "
+    return (f"ROUTE_B_NOT_AVAILABLE: open-f element {open_f[0]}: route B covers Ce-Yb and Pa-Lr with "
+            f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model); not yet two open shells "
             f"or electropositive/covalent partners")
 
 
@@ -148,13 +153,13 @@ def _basis_sizes(element: str, basis: str, cv: bool, so: bool, partner: str = "O
     """(AOs, frozen orbitals, electrons of the neutral) of Ln-X in this basis."""
     from pyscf import gto
     from .adaptive.stage3_execution import valence_frozen_core_orbitals
-    from .axial.ln_diatomic import CV_FROZEN_LN, partner_basis
+    from .axial.ln_diatomic import cv_frozen_orbitals, partner_basis
     from .axial.ln_oxide import _ln_basis
     mol = gto.M(atom=f"{element} 0 0 0; {partner} 0 0 {R_SCREEN_ANGSTROM}", verbose=0,
                 basis={element: _ln_basis(element, basis, uncontract=so, cv=cv),
                        partner: partner_basis(partner, basis, cv)},
                 spin=(gto.charge(element) + gto.charge(partner)) % 2)
-    nfz = CV_FROZEN_LN if cv else valence_frozen_core_orbitals(mol)
+    nfz = cv_frozen_orbitals(element) if cv else valence_frozen_core_orbitals(mol)
     return mol.nao_nr(), nfz, mol.nelectron
 
 
@@ -567,9 +572,9 @@ def final_verdict(route: Mapping[str, Any]) -> dict:
     if route.get("status") != "CLEARED":
         return {"outcome": "UNRESOLVED", "blocking": [f"route B: {route.get('reason')}"], "warnings": []}
     lo, hi = route["ea0_lower_ev"], route["ea0_upper_ev"]
-    warnings = [f"route B (axial determinants, lanthanide diatomic); competitor widening "
+    warnings = [f"route B (axial determinants, f-element diatomic); competitor widening "
                 f"{route['competitor_widening_ev']}"] if route.get("competitor_widening_ev") else \
-        ["route B (axial determinants, lanthanide diatomic)"]
+        ["route B (axial determinants, f-element diatomic)"]
     if hi < 0.0:
         return {"outcome": "UNBOUND", "blocking": [], "warnings": warnings,
                 "reason": "EA_0 interval below zero (route B)"}

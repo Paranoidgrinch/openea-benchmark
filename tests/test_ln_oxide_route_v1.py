@@ -50,7 +50,10 @@ def test_route_selection():
     assert rb.route_b_element("La", "O") is None and rb.route_b_element("Lu", "O") is None
     assert rb.route_b_element("Pr", "F") == "Pr" and rb.route_b_pair("H", "Tb") == ("Tb", "H")
     assert rb.route_b_unavailable("Pr", "I").startswith("ROUTE_B_NOT_AVAILABLE")
-    assert rb.route_b_unavailable("U", "O").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_pair("U", "O") == ("U", "O") and rb.route_b_pair("Cl", "Pa") == ("Pa", "Cl")
+    assert rb.route_b_unavailable("U", "O") is None
+    assert rb.route_b_unavailable("U", "Li").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_pair("Th", "O") is None and rb.route_b_pair("Ac", "O") is None
     assert rb.route_b_unavailable("Th", "O") is None and rb.route_b_unavailable("O", "H") is None
 
 
@@ -137,3 +140,26 @@ def test_general_partner_occupations_and_screen_distance(tmp_path):
     assert occ[2] == (4, 2) and occ[3] == (1, 1) and occ[0] == (16, 14)   # 3d4d + f + 5d; core + f + 6s
     scan = rb.screen_distance("Tb", "O", tmp_path / "p", fake_point)
     assert scan["status"] == "SCANNED" and scan["r_screen"] == pytest.approx(1.80, abs=0.021)
+
+
+def test_actinide_ionic_model():
+    """[Rn] core with 5f / 7s / 6d: UO = U2+ O2-, the closed 4f below the open 5f in every m block."""
+    from openea_benchmark.axial import ln_diatomic as d
+    assert d.series_of("U") == "An" and d.series_of("Tb") == "Ln"
+    assert d.cv_frozen_orbitals("U") == 30 and d.cv_frozen_orbitals("Tb") == 14
+    assert d.metal_valence_electrons("U", "O", 0) == 4 and d.metal_valence_electrons("U", "O", -1) == 5
+    assert d.metal_valence_electrons("Pa", "F", 0) == 4
+    assert d.closed_per_m(86) == {0: 15, 1: 9, -1: 9, 2: 4, -2: 4, 3: 1, -3: 1}
+    assert d.molecular_closed_per_m("O", d.RN_CORE)[0] == 18
+    cands = d.screen_candidates("U", "O", 0)
+    assert {c.nf for c in cands} == {1, 2, 3, 4} and all(c.series == "An" for c in cands)
+    assert all(d.molecular_charge("U", "O", c) == 0 for c in cands)
+    cfg = d.LnXConfig((3, 2, 1), (), 1, 0, (), (), "An")
+    assert cfg.label() == "5f3[a3,2,1] 7s1 ML=6 2S=4"
+    assert d.ion_charge("U", cfg) == 2 and d.molecular_charge("U", "O", cfg) == 0
+    occ = d.molecular_occupation(cfg, "O")
+    assert occ[3] == (2, 1) and occ[-3] == (1, 1) and occ[0] == (19, 18)
+    d_cfg = d.LnXConfig((3, 2), (), 1, 0, (1,), (), "An")
+    assert d_cfg.label() == "5f2[a3,2] 7s1 6d1[a1] ML=6 2S=4"
+    # lanthanide labels (cache keys) unchanged
+    assert d.LnXConfig((3, 2, 1, 0, -1, -2, -3), (3,), 1).label() == "4f8[a3,2,1,0,-1,-2,-3;b3] 6s1 ML=3 2S=7"

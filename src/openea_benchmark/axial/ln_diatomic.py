@@ -1,12 +1,17 @@
-"""Lanthanide diatomics Ln-X as axial determinants (Route B beyond the monoxides, 2026-12-01).
+"""Lanthanide and actinide diatomics M-X as axial determinants (Route B beyond the monoxides,
+2026-12-01; actinides 2026-12-02).
 
 Ionic reference picture for an electronegative main-group partner X (H, N, O, F, P, S, Cl, As,
-Se, Br): X takes ``v`` electrons to its noble-gas shell (PARTNER_ACCEPTS), Ln keeps its [Xe]
-core, and the remaining Ln electrons sit in the open 4f shell (Hund high spin, one axial
-determinant per choice of m values), the 6s-like sigma orbital (m = 0) and at most one 5d
-electron (m = 0, +-1, +-2), spins parallel to the f shell.  The closed shells per m block are
-computed from the cores (``closed_per_m``), not tabulated, so LnO gives the monoxide model
-of ``ln_oxide`` exactly ({0: 14, +-1: 7, +-2: 2}).
+Se, Br): X takes ``v`` electrons to its noble-gas shell (PARTNER_ACCEPTS), the metal keeps its
+noble-gas core ([Xe] for Ln, [Rn] for An: ``F_SERIES``), and the remaining metal electrons sit
+in the open f shell (4f / 5f; Hund high spin, one axial determinant per choice of m values),
+the ns-like sigma orbital (6s / 7s, m = 0) and at most one (n-1)d electron (5d / 6d, m = 0,
++-1, +-2), spins parallel to the f shell.  The closed shells per m block are computed from the
+cores (``closed_per_m``), not tabulated, so LnO gives the monoxide model of ``ln_oxide``
+exactly ({0: 14, +-1: 7, +-2: 2}).  In an actinide the closed 4f shell lies below the open 5f
+in every m block (free ion: 4f14 closed, ``FSeries.ion_closed``); the open 5f orbitals are the
+highest occupied f orbitals of each block (``_outer``), and the f purity subtracts the closed
+4f population.
 
 The partners are restricted to all-electron bases up to Kr (the axial integrals are X2C
 all-electron; no ECP partner yet).  Electropositive and covalent partners (alkali, alkaline
@@ -21,14 +26,51 @@ from dataclasses import dataclass
 import numpy as np
 
 XE_CORE = 54
+RN_CORE = 86
 Z = {"H": 1, "N": 7, "O": 8, "F": 9, "P": 15, "S": 16, "Cl": 17, "As": 33, "Se": 34, "Br": 35,
      "La": 57, "Ce": 58, "Pr": 59, "Nd": 60, "Pm": 61, "Sm": 62, "Eu": 63, "Gd": 64, "Tb": 65, "Dy": 66,
-     "Ho": 67, "Er": 68, "Tm": 69, "Yb": 70, "Lu": 71}
+     "Ho": 67, "Er": 68, "Tm": 69, "Yb": 70, "Lu": 71,
+     "Ac": 89, "Th": 90, "Pa": 91, "U": 92, "Np": 93, "Pu": 94, "Am": 95, "Cm": 96, "Bk": 97, "Cf": 98,
+     "Es": 99, "Fm": 100, "Md": 101, "No": 102, "Lr": 103}
 PARTNER_ACCEPTS = {"H": 1, "F": 1, "Cl": 1, "Br": 1, "O": 2, "S": 2, "Se": 2, "N": 3, "P": 3, "As": 3}
 # Shells of the noble-gas cores (electrons -> shells as (n, l)).
 _SHELLS = ((1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2), (4, 0), (4, 1), (4, 2), (5, 0), (5, 1))
-NOBLE_CORES = {0: (), 2: _SHELLS[:1], 10: _SHELLS[:3], 18: _SHELLS[:5], 36: _SHELLS[:8], 54: _SHELLS[:11]}
+NOBLE_CORES = {0: (), 2: _SHELLS[:1], 10: _SHELLS[:3], 18: _SHELLS[:5], 36: _SHELLS[:8], 54: _SHELLS[:11],
+               86: _SHELLS[:11] + ((4, 3), (5, 2), (6, 0), (6, 1))}
 CV_FROZEN_LN = 14     # [Ar]3d10 of Ln frozen in the core-valence point; partner core correlated
+
+
+@dataclass(frozen=True)
+class FSeries:
+    """One open-f series: the metal's noble-gas core in the ionic model, the labels of the open
+    f, the sigma (ns) and the (n-1)d shell, the closed shells per l of the free ion below them,
+    and the orbitals frozen in the core-valence point (the valence frozen core minus the
+    (n-1) s, p, d shell below the valence: Ln [Ar]3d10 with 4s4p4d correlated, An [Kr]4d10 4f14
+    with 5s5p5d correlated; the 4f of an actinide lies below 5s)."""
+    core: int
+    f: str
+    s: str
+    d: str
+    ion_closed: tuple
+    cv_frozen: int
+
+
+F_SERIES = {"Ln": FSeries(XE_CORE, "4f", "6s", "5d", ((0, 5), (1, 4), (2, 2)), CV_FROZEN_LN),
+            "An": FSeries(RN_CORE, "5f", "7s", "6d", ((0, 6), (1, 5), (2, 3), (3, 1)), 30)}
+
+
+def series_of(element: str) -> str:
+    """"Ln" (La-Lu) or "An" (Ac-Lr)."""
+    z = Z.get(element, 0)
+    if 57 <= z <= 71:
+        return "Ln"
+    if 89 <= z <= 103:
+        return "An"
+    raise ValueError(f"{element}: not a lanthanide or actinide")
+
+
+def cv_frozen_orbitals(element: str) -> int:
+    return F_SERIES[series_of(element)].cv_frozen
 
 
 def closed_per_m(n_core_electrons: int) -> dict[int, int]:
@@ -44,8 +86,8 @@ def partner_closed_per_m(partner: str) -> dict[int, int]:
     return closed_per_m(Z[partner] + PARTNER_ACCEPTS[partner])
 
 
-def molecular_closed_per_m(partner: str) -> dict[int, int]:
-    occ = dict(closed_per_m(XE_CORE))
+def molecular_closed_per_m(partner: str, core: int = XE_CORE) -> dict[int, int]:
+    occ = dict(closed_per_m(core))
     for m, n in partner_closed_per_m(partner).items():
         occ[m] = occ.get(m, 0) + n
     return occ
@@ -53,13 +95,15 @@ def molecular_closed_per_m(partner: str) -> dict[int, int]:
 
 @dataclass(frozen=True)
 class LnXConfig:
-    """Open-shell part of one determinant: 4f m values per spin, 6s (m = 0) and 5d m values."""
+    """Open-shell part of one determinant: f m values per spin, the sigma s (m = 0) and d m
+    values; ``series`` "Ln" (4f 6s 5d) or "An" (5f 7s 6d)."""
     f_alpha: tuple[int, ...]
     f_beta: tuple[int, ...] = ()
     s_alpha: int = 0
     s_beta: int = 0
     d_alpha: tuple[int, ...] = ()
     d_beta: tuple[int, ...] = ()
+    series: str = "Ln"
 
     @property
     def nf(self) -> int:
@@ -83,11 +127,12 @@ class LnXConfig:
                 + len(self.d_alpha) - len(self.d_beta))
 
     def label(self) -> str:
-        f = (f"4f{self.nf}[a{','.join(map(str, self.f_alpha))}"
+        sh = F_SERIES[self.series]
+        f = (f"{sh.f}{self.nf}[a{','.join(map(str, self.f_alpha))}"
              + (f";b{','.join(map(str, self.f_beta))}" if self.f_beta else "") + "]")
-        d = (f" 5d{self.nd}[a{','.join(map(str, self.d_alpha))}"
+        d = (f" {sh.d}{self.nd}[a{','.join(map(str, self.d_alpha))}"
              + (f";b{','.join(map(str, self.d_beta))}" if self.d_beta else "") + "]") if self.nd else ""
-        return f + (f" 6s{self.ns}" if self.ns else "") + d + f" ML={self.m_l} 2S={self.spin}"
+        return f + (f" {sh.s}{self.ns}" if self.ns else "") + d + f" ML={self.m_l} 2S={self.spin}"
 
 
 def f_arrangements(nf: int) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -98,8 +143,8 @@ def f_arrangements(nf: int) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
     return [(tuple(ms), c) for c in itertools.combinations(ms, nf - 7)]
 
 
-def configurations(nf: int, ns: int, nd: int = 0) -> list[LnXConfig]:
-    """Hund high-spin f^nf with ns sigma electrons and nd (0 or 1) 5d electrons parallel to the f
+def configurations(nf: int, ns: int, nd: int = 0, series: str = "Ln") -> list[LnXConfig]:
+    """Hund high-spin f^nf with ns sigma electrons and nd (0 or 1) d electrons parallel to the f
     spin, one determinant per m choice up to the mirror m -> -m (M_L >= 0)."""
     if nd > 1:
         raise ValueError("at most one 5d electron")
@@ -108,9 +153,9 @@ def configurations(nf: int, ns: int, nd: int = 0) -> list[LnXConfig]:
     for fa, fb in f_arrangements(nf):
         for d in ((None,) if nd == 0 else range(2, -3, -1)):
             da = () if d is None else (d,)
-            cfg = LnXConfig(fa, fb, s_alpha, s_beta, da, ())
+            cfg = LnXConfig(fa, fb, s_alpha, s_beta, da, (), series)
             mirror = LnXConfig(tuple(sorted((-m for m in fa), reverse=True)), tuple(sorted((-m for m in fb), reverse=True)),
-                               s_alpha, s_beta, tuple(-m for m in da), ())
+                               s_alpha, s_beta, tuple(-m for m in da), (), series)
             key = min((fa, fb, da), (mirror.f_alpha, mirror.f_beta, mirror.d_alpha))
             if key in seen:
                 continue
@@ -120,25 +165,26 @@ def configurations(nf: int, ns: int, nd: int = 0) -> list[LnXConfig]:
 
 
 def metal_valence_electrons(element: str, partner: str, charge: int) -> int:
-    """Ln electrons beyond [Xe] in Ln^(v+q)+ X^v- (q = molecular charge)."""
-    return Z[element] - XE_CORE - (PARTNER_ACCEPTS[partner] + charge)
+    """Metal electrons beyond its noble-gas core in M^(v+q)+ X^v- (q = molecular charge)."""
+    return Z[element] - F_SERIES[series_of(element)].core - (PARTNER_ACCEPTS[partner] + charge)
 
 
 def screen_candidates(element: str, partner: str, charge: int, *, max_nd: int = 1) -> list[LnXConfig]:
     """f^(k-ns-nd) 6s^ns 5d^nd for ns = 0..2, nd = 0..max_nd (6s^2 only for the anion side of
     the monoxide picture is not imposed here: every split of the k electrons is screened)."""
     k = metal_valence_electrons(element, partner, charge)
+    series = series_of(element)
     out = []
     for ns in (0, 1, 2):
         for nd in range(0, max_nd + 1):
             nf = k - ns - nd
             if 0 <= nf <= 14:
-                out += configurations(nf, ns, nd)
+                out += configurations(nf, ns, nd, series)
     return out
 
 
 def molecular_occupation(cfg: LnXConfig, partner: str) -> dict[int, tuple[int, int]]:
-    occ = {k: [v, v] for k, v in molecular_closed_per_m(partner).items()}
+    occ = {k: [v, v] for k, v in molecular_closed_per_m(partner, F_SERIES[cfg.series].core).items()}
     for spin, ms in ((0, cfg.f_alpha), (1, cfg.f_beta), (0, cfg.d_alpha), (1, cfg.d_beta)):
         for m in ms:
             occ.setdefault(m, [0, 0])[spin] += 1
@@ -148,7 +194,7 @@ def molecular_occupation(cfg: LnXConfig, partner: str) -> dict[int, tuple[int, i
 
 
 def ion_charge(element: str, cfg: LnXConfig) -> int:
-    return Z[element] - XE_CORE - cfg.nf - cfg.ns - cfg.nd
+    return Z[element] - F_SERIES[cfg.series].core - cfg.nf - cfg.ns - cfg.nd
 
 
 def molecular_charge(element: str, partner: str, cfg: LnXConfig) -> int:
@@ -169,7 +215,8 @@ def partner_basis(partner: str, x: str, cv: bool = False):
 
 
 def ion_orbitals(element: str, cfg: LnXConfig, ln_basis, cholesky_tol=1e-8):
-    """(l, m)-blocked UHF of the free Ln ion with the configuration's f, 6s and 5d electrons."""
+    """(l, m)-blocked UHF of the free metal ion with the configuration's f, s and d electrons
+    on top of its closed core shells (``FSeries.ion_closed``)."""
     from pyscf import gto, scf
     from .basis import axial_integrals
     from .scf import atomic_blocks, atomic_occupation, axial_uhf, minao_density
@@ -182,9 +229,9 @@ def ion_orbitals(element: str, cfg: LnXConfig, ln_basis, cholesky_tol=1e-8):
         alpha[2] = list(cfg.d_alpha)
     if cfg.d_beta:
         beta[2] = list(cfg.d_beta)
-    closed = {0: 5, 1: 4, 2: 2}
+    closed = dict(F_SERIES[cfg.series].ion_closed)
     if cfg.s_alpha and cfg.s_beta:
-        closed[0] = 6
+        closed[0] += 1
     elif cfg.s_alpha:
         alpha[0] = [0]
     occ = atomic_occupation(closed, alpha, beta)
@@ -224,10 +271,13 @@ def diatomic_scf(element: str, partner: str, cfg: LnXConfig, r: float, x: str = 
     ints = axial_integrals(mol, hcore_ao=scf.UHF(mol).sfx2c1e().get_hcore(), cholesky_tol=cholesky_tol)
     s_index = {spin: set(_outer(atom, ion, spin, 0, (cfg.s_alpha, cfg.s_beta)[spin])) for spin in (0, 1)}
     d_index = {spin: set(_outer(atom, ion, spin, 2, len((cfg.d_alpha, cfg.d_beta)[spin]))) for spin in (0, 1)}
+    # the open f orbitals: the highest occupied f orbitals of the ion (Ln: every occupied f
+    # orbital; An: above the closed 4f)
+    f_index = {spin: set(_outer(atom, ion, spin, 3, len((cfg.f_alpha, cfg.f_beta)[spin]))) for spin in (0, 1)}
 
     def follow(spin, j, m, w):
-        # open f orbitals and (unless frozen f) the open 6s and 5d of the ion
-        return w.get(3, 0.0) > 0.5 or (not freeze_f and (j in s_index[spin] or j in d_index[spin]))
+        # open f orbitals and (unless frozen f) the open s and d of the ion
+        return j in f_index[spin] or (not freeze_f and (j in s_index[spin] or j in d_index[spin]))
     dm_ln, ref = embed_atomic_orbitals(mol, ints, 0, atom, ion, follow)
     on_ln = np.arange(mol.nao_nr()) < mol.aoslice_by_atom()[0][3]
     dm_x = minao_density(mol, ints)
@@ -247,15 +297,18 @@ def diatomic_point(element: str, partner: str, cfg: LnXConfig, r: float, x: str 
     from .ln_oxide import OxidePoint, f_purity
     mol, ints, res, ion = diatomic_scf(element, partner, cfg, r, x, freeze_f=freeze_f, cv=cv, max_cycle=max_cycle,
                                        verbose=verbose)
-    point = OxidePoint(cfg, mol.charge, r, res.e_tot, res.converged, res.s2, f_purity(mol, ints, res, cfg), {},
-                       ion.e_tot, "frozen_f" if freeze_f else "free")
+    closed_f = dict(F_SERIES[cfg.series].ion_closed).get(3, 0)
+    point = OxidePoint(cfg, mol.charge, r, res.e_tot, res.converged, res.s2,
+                       f_purity(mol, ints, res, cfg, closed_f=closed_f), {}, ion.e_tot,
+                       "frozen_f" if freeze_f else "free")
     if methods and res.converged:
         try:
             nfz = valence_frozen_core_orbitals(mol)
             point.correlation = axial_cc(ints, res, mol.nelectron, nfz, methods, diagnostics=point.cc_diagnostics)
             if cv:
                 point.correlation = {**{f"val_{k}": v for k, v in point.correlation.items()},
-                                     **{f"cv_{k}": v for k, v in axial_cc(ints, res, mol.nelectron, CV_FROZEN_LN,
+                                     **{f"cv_{k}": v for k, v in axial_cc(ints, res, mol.nelectron,
+                                                                          F_SERIES[cfg.series].cv_frozen,
                                                                           methods).items()}}
             point.cc_status = "CONVERGED"
         except CCNotConverged as exc:

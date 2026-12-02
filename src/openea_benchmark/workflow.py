@@ -407,7 +407,7 @@ def _run_symmetry_auto(args) -> int:
     system_dir = args.output / f"{atom_a}{atom_b}"
     pair = route_b_pair(atom_a, atom_b)
     if pair is not None and not args.auto_dry_run and not args.no_electronic_ea:
-        # Route B: lanthanide with an open 4f shell and an electronegative main-group partner,
+        # Route B: lanthanide or actinide with an open f shell and an electronegative main-group partner,
         # axial determinants (ln_oxide_route, axial.ln_diatomic).
         from .ln_oxide_route import final_verdict as route_b_verdict, run_route_b
         print(f"[SYMMETRY AUTO] route B (axial determinants) for {atom_a}{atom_b}", flush=True)

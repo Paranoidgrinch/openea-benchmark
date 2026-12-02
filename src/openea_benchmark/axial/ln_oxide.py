@@ -247,12 +247,13 @@ def _outer_s(atom, ion, spin: int) -> int:
     return max(cand, key=lambda j: ion.mo_energy[spin][j])
 
 
-def f_purity(mol, ints, res, cfg: LnConfig) -> dict:
+def f_purity(mol, ints, res, cfg: LnConfig, closed_f: int = 0) -> dict:
     """Ln-4f Mulliken population of the occupied orbitals of each spin and m block that
     should carry an f electron, minus the f population that block has without one (the
     same block of the closed-shell occupation is not available, so the background is the
     small f admixture of the closed orbitals, < 0.05 here); about 1 when the f electron
-    stayed f, about 0 when it went to 5d."""
+    stayed f, about 0 when it went to 5d.  ``closed_f`` closed f shells below the open one
+    (actinides: the 4f14 under the open 5f) are subtracted, one per spin and m block."""
     lval = np.concatenate([[mol.bas_angular(ib)] * (2 * mol.bas_angular(ib) + 1) * mol.bas_nctr(ib)
                            for ib in range(mol.nbas)])
     on_ln = np.arange(mol.nao_nr()) < mol.aoslice_by_atom()[0][3]
@@ -263,5 +264,5 @@ def f_purity(mol, ints, res, cfg: LnConfig) -> dict:
         w = np.einsum("pj,pj->j", c[mask], (ints.ovlp @ c)[mask])
         m_occ = res.mo_m[spin][:res.nocc[spin]]
         for m in ms:
-            out[f"{'ab'[spin]}{m}"] = round(float(w[m_occ == m].sum()), 3)
+            out[f"{'ab'[spin]}{m}"] = round(float(w[m_occ == m].sum()) - closed_f, 3)
     return out
