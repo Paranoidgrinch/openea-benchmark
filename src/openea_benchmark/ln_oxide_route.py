@@ -1,8 +1,8 @@
 """Route B in the workflow: lanthanides and actinides with an open f shell (axial determinants).
 
 Which molecules (``route_b_pair``): Ln = Ce ... Yb and An = Pa ... Lr with a main-group partner
-that the ionic model M^(v+q)+ X^v- covers (``axial.ln_diatomic.PARTNER_ACCEPTS``: H, F, Cl, Br;
-O, S, Se; N, P, As).  Real-orbital determinants represent a Hund f^n term only for n in
+that the ionic model M^(v+q)+ X^v- covers (``axial.ln_diatomic.PARTNER_ACCEPTS``: H, F, Cl, Br,
+I; O, S, Se, Te; N, P, As, Sb; partners beyond Kr in ANO-RCC-VnZP).  Real-orbital determinants represent a Hund f^n term only for n in
 {0, 1, 6, 7, 8, 13, 14}, and the Stage-3 chain cannot rank the f arrangements; complex
 (L_z-adapted) determinants represent the maximum-M_L component of every f^n term as one
 determinant (``axial``).  La, Lu, Ac and Th (no open f in the ground configurations of their

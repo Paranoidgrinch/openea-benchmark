@@ -28,11 +28,19 @@ import numpy as np
 XE_CORE = 54
 RN_CORE = 86
 Z = {"H": 1, "N": 7, "O": 8, "F": 9, "P": 15, "S": 16, "Cl": 17, "As": 33, "Se": 34, "Br": 35,
+     "Sb": 51, "Te": 52, "I": 53,
      "La": 57, "Ce": 58, "Pr": 59, "Nd": 60, "Pm": 61, "Sm": 62, "Eu": 63, "Gd": 64, "Tb": 65, "Dy": 66,
      "Ho": 67, "Er": 68, "Tm": 69, "Yb": 70, "Lu": 71,
      "Ac": 89, "Th": 90, "Pa": 91, "U": 92, "Np": 93, "Pu": 94, "Am": 95, "Cm": 96, "Bk": 97, "Cf": 98,
      "Es": 99, "Fm": 100, "Md": 101, "No": 102, "Lr": 103}
-PARTNER_ACCEPTS = {"H": 1, "F": 1, "Cl": 1, "Br": 1, "O": 2, "S": 2, "Se": 2, "N": 3, "P": 3, "As": 3}
+PARTNER_ACCEPTS = {"H": 1, "F": 1, "Cl": 1, "Br": 1, "I": 1, "O": 2, "S": 2, "Se": 2, "Te": 2,
+                   "N": 3, "P": 3, "As": 3, "Sb": 3}
+# Partners beyond Kr: no all-electron correlation-consistent set in the library (cc-pVnZ-X2C /
+# -DK stop at Kr there; Dyall's avnz are uncontracted, I av4z 252 functions).  ANO-RCC-VnZP:
+# all-electron, relativistically contracted, D/T/Q truncations of one primitive set, as diffuse
+# as aug-cc-pVnZ-PP (I: smallest s/p 0.025/0.033 vs 0.033/0.026 in aVQZ-PP), and built for
+# core correlation ("RCC"), so the core-valence point uses the same set.
+HEAVY_PARTNER_BASIS = "ANO-RCC-V{x}ZP"
 # Shells of the noble-gas cores (electrons -> shells as (n, l)).
 _SHELLS = ((1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2), (4, 0), (4, 1), (4, 2), (5, 0), (5, 1))
 NOBLE_CORES = {0: (), 2: _SHELLS[:1], 10: _SHELLS[:3], 18: _SHELLS[:5], 36: _SHELLS[:8], 54: _SHELLS[:11],
@@ -74,9 +82,9 @@ def cv_frozen_orbitals(element: str) -> int:
 
 
 def partner_cv_frozen(partner: str) -> int:
-    """Partner orbitals frozen in the core-valence point: the shells below the one its
-    aug-cc-pwCVnZ set correlates (first row 1s correlated: none; second row 2s2p: 1s; third
-    row 3s3p3d: [Ne])."""
+    """Partner orbitals frozen in the core-valence point: the shells below the (n-1) shell its
+    core-valence set correlates (first row 1s correlated: none; second row 2s2p: 1s; third row
+    3s3p3d, aug-cc-pwCVnZ: [Ne]; fourth row 4s4p4d, ANO-RCC: [Ar]3d10)."""
     z = Z[partner]
     if z <= 10:
         return 0
@@ -84,30 +92,93 @@ def partner_cv_frozen(partner: str) -> int:
         return 1
     if z <= 36:
         return 5
-    raise ValueError(f"{partner}: no core-valence partner model beyond Kr")
+    if z <= 54:
+        return 14
+    raise ValueError(f"{partner}: no core-valence partner model beyond Xe")
 
 
-def cv_frozen_count(mol, ints, res, element: str, partner: str) -> int:
-    """Frozen orbitals (lowest by energy, as the CC codes freeze them) of the core-valence point:
-    every orbital up to the highest of the metal's frozen core shells (``FSeries.cv_frozen``
-    lowest orbitals on the metal by Mulliken weight) and the partner's (``partner_cv_frozen``),
-    the larger count of the two spins.  The plain metal count split shells (2026-12-02):
-    TbCl froze Cl 1s (between Tb 2p and 3s) and only 4 of the 5 Tb 3d; UO froze O 1s (below
-    U 4f) and only 6 of the 7 U 4f.  Now TbCl freezes 15, UO 31 (O 1s frozen with the 4f below
-    the correlated U 5s5p5d); LnO / LnF are unchanged (O 1s, F 1s above Ln 3d)."""
-    on_metal = np.arange(mol.nao_nr()) < mol.aoslice_by_atom()[0][3]
-    n_metal, n_partner = cv_frozen_orbitals(element), partner_cv_frozen(partner)
-    count = 0
+def frozen_core_counts(element: str, partner: str, cv: bool = False) -> tuple[int, int]:
+    """(metal, partner) core orbitals frozen in a CC point: each atom's valence frozen core
+    (``heavy_elements.valence_core_orbitals``: Ln [Kr]4d10, An [Xe]4f14 5d10, O 1s, Br
+    [Ar]3d10, I [Kr]4d10), or in the core-valence point ``FSeries.cv_frozen`` and
+    ``partner_cv_frozen``."""
+    from ..heavy_elements import valence_core_orbitals
+    if cv:
+        return cv_frozen_orbitals(element), partner_cv_frozen(partner)
+    return valence_core_orbitals(Z[element]), valence_core_orbitals(Z[partner])
+
+
+CORE_LOCALIZATION = 0.95   # a frozen core orbital lies on one atom (Mulliken weight)
+
+
+def select_frozen(w_metal, energies, nocc: int, n_metal: int, n_partner: int) -> list[int]:
+    """The ``n_metal`` lowest occupied orbitals on the metal and the ``n_partner`` lowest on the
+    partner (Mulliken weight on the metal above / below 1/2), in energy order.  Refused unless
+    every chosen orbital lies on one atom (CORE_LOCALIZATION) and no orbital left correlated
+    below an atom's highest chosen one carries weight on that atom (a core orbital mixed over
+    both atoms, or a shell cut in two)."""
+    w = np.asarray(w_metal, dtype=float)
+    order = sorted(range(nocc), key=lambda j: energies[j])
+    metal = [j for j in order if w[j] > 0.5][:n_metal]
+    partner = [j for j in order if w[j] <= 0.5][:n_partner]
+    if len(metal) < n_metal or len(partner) < n_partner:
+        raise ValueError("fewer occupied orbitals on an atom than its frozen core")
+    chosen = set(metal + partner)
+    bad = [j for j in chosen if 1.0 - CORE_LOCALIZATION < w[j] < CORE_LOCALIZATION]
+    for picked, weight in ((metal, w), (partner, 1.0 - w)):
+        if picked:
+            top = max(energies[j] for j in picked)
+            bad += [j for j in order if j not in chosen and energies[j] <= top
+                    and weight[j] > 1.0 - CORE_LOCALIZATION]
+    if bad:
+        raise ValueError(f"frozen core orbitals not localized on one atom: orbitals {sorted(set(bad))} "
+                         f"(metal weights {[round(float(w[j]), 3) for j in sorted(set(bad))]})")
+    return sorted(chosen, key=lambda j: energies[j])
+
+
+def _metal_weights(mol, ints, c: np.ndarray) -> np.ndarray:
+    """Mulliken weight on the metal (first atom) of each column of ``c`` (axial AO basis; for
+    spinors (2n rows) the two components are summed)."""
+    n = mol.nao_nr()
+    on_metal = np.arange(n) < mol.aoslice_by_atom()[0][3]
+    return sum(np.einsum("pj,pj->j", part[on_metal], (ints.ovlp @ part)[on_metal])
+               for part in ((c,) if c.shape[0] == n else (c[:n], c[n:])))
+
+
+def frozen_first(mol, ints, res, element: str, partner: str, cv: bool = False):
+    """(UHF result with the frozen core orbitals first, their number).  The CC codes freeze the
+    first columns; the lowest N by energy is not each atom's core once core levels of the two
+    atoms interleave with correlated shells (2026-12-02: TbCl froze Cl 1s and 4 of 5 Tb 3d in
+    the core-valence point, UO O 1s and 6 of 7 U 4f, TbAs / TbI the Tb 5s instead of a partner
+    (n-1)d in the valence point).  The occupied orbitals are permuted (the reference density
+    and the canonical Fock of the correlated orbitals are unchanged); the identity wherever the
+    core is the lowest N (LnO, LnF)."""
+    from dataclasses import replace
+    n_metal, n_partner = frozen_core_counts(element, partner, cv)
+    coeffs, energies, labels = [], [], []
     for spin in (0, 1):
-        nocc = res.nocc[spin]
-        c = res.mo_coeff[spin][:, :nocc]
-        w = np.einsum("pj,pj->j", c[on_metal], (ints.ovlp @ c)[on_metal])
-        order = [int(j) for j in np.argsort(res.mo_energy[spin][:nocc], kind="stable")]
-        if order != list(range(nocc)):
-            raise ValueError("occupied orbitals not in energy order: the CC codes freeze the first columns")
-        need = [j for j in order if w[j] > 0.5][:n_metal] + [j for j in order if w[j] <= 0.5][:n_partner]
-        count = max(count, 1 + max(need, default=-1))
-    return count
+        nocc, c = res.nocc[spin], res.mo_coeff[spin]
+        eps = np.asarray(res.mo_energy[spin])
+        fz = select_frozen(_metal_weights(mol, ints, c[:, :nocc]), eps, nocc, n_metal, n_partner)
+        keep = set(fz)
+        perm = fz + [j for j in range(nocc) if j not in keep] + list(range(nocc, c.shape[1]))
+        coeffs.append(c[:, perm])
+        energies.append(eps[perm])
+        labels.append(np.asarray(res.mo_m[spin])[perm])
+    return replace(res, mo_coeff=tuple(coeffs), mo_energy=tuple(energies), mo_m=tuple(labels)), n_metal + n_partner
+
+
+def frozen_first_spinors(mol, ints, ghf, element: str, partner: str):
+    """``frozen_first`` for GHF spinors (each core orbital twice, Kramers partners)."""
+    from dataclasses import replace
+    n_metal, n_partner = frozen_core_counts(element, partner)
+    eps = np.asarray(ghf.mo_energy)
+    fz = select_frozen(_metal_weights(mol, ints, ghf.mo_coeff[:, :ghf.nocc]), eps, ghf.nocc,
+                       2 * n_metal, 2 * n_partner)
+    keep = set(fz)
+    perm = fz + [j for j in range(ghf.nocc) if j not in keep] + list(range(ghf.nocc, ghf.mo_coeff.shape[1]))
+    return (replace(ghf, mo_coeff=ghf.mo_coeff[:, perm], mo_energy=eps[perm],
+                    two_omega=np.asarray(ghf.two_omega)[perm]), 2 * (n_metal + n_partner))
 
 
 def closed_per_m(n_core_electrons: int) -> dict[int, int]:
@@ -239,8 +310,12 @@ def molecular_charge(element: str, partner: str, cfg: LnXConfig) -> int:
 
 
 def partner_basis(partner: str, x: str, cv: bool = False):
-    """aug-cc-pV{x}Z (core-valence: aug-cc-pwCV{x}Z where it exists, else the valence set)."""
+    """aug-cc-pV{x}Z (core-valence: aug-cc-pwCV{x}Z where it exists, else the valence set);
+    beyond Kr the ANO-RCC-V{x}ZP shells for both (HEAVY_PARTNER_BASIS)."""
     from pyscf import gto
+    if Z[partner] > 36:
+        from ..heavy_elements import resolve_named_basis
+        return resolve_named_basis(HEAVY_PARTNER_BASIS.format(x=x.upper()), partner).shells
     if cv:
         name = f"aug-cc-pwcv{x.lower()}z"
         try:
@@ -340,18 +415,22 @@ def diatomic_point(element: str, partner: str, cfg: LnXConfig, r: float, x: str 
                        "frozen_f" if freeze_f else "free")
     if methods and res.converged:
         try:
-            nfz = valence_frozen_core_orbitals(mol)
-            point.correlation = axial_cc(ints, res, mol.nelectron, nfz, methods, diagnostics=point.cc_diagnostics)
+            ref, nfz = frozen_first(mol, ints, res, element, partner)
+            if nfz != valence_frozen_core_orbitals(mol):
+                raise ValueError(f"frozen core {nfz} != valence frozen core {valence_frozen_core_orbitals(mol)}")
+            point.correlation = axial_cc(ints, ref, mol.nelectron, nfz, methods, diagnostics=point.cc_diagnostics)
             if cv:
-                nfz_cv = cv_frozen_count(mol, ints, res, element, partner)
+                ref_cv, nfz_cv = frozen_first(mol, ints, res, element, partner, cv=True)
                 point.cc_diagnostics["frozen_valence"] = nfz
                 point.cc_diagnostics["frozen_core_valence"] = nfz_cv
                 point.correlation = {**{f"val_{k}": v for k, v in point.correlation.items()},
-                                     **{f"cv_{k}": v for k, v in axial_cc(ints, res, mol.nelectron, nfz_cv,
+                                     **{f"cv_{k}": v for k, v in axial_cc(ints, ref_cv, mol.nelectron, nfz_cv,
                                                                           methods).items()}}
             point.cc_status = "CONVERGED"
         except CCNotConverged as exc:
             point.cc_status = f"NOT_CONVERGED: {exc}"
+        except ValueError as exc:   # frozen core not separable by atom
+            point.cc_status = f"FROZEN_CORE_UNDEFINED: {exc}"
     return point
 
 
@@ -374,7 +453,6 @@ def diatomic_soc_increment(element: str, partner: str, cfg: LnXConfig, r: float,
     n = hsf.shape[0]
     hsf2 = np.block([[hsf, np.zeros((n, n))], [np.zeros((n, n)), hsf]])
     start, _ = spinor_start(res, lowest_omega_flip(cfg))
-    nfz = 2 * valence_frozen_core_orbitals(mol)
     out = {"status": "COMPLETED", "nao": mol.nao_nr(),
            "omega_twice": int(2 * cfg.m_l + (-1 if lowest_omega_flip(cfg) else 1) * cfg.spin)}
     for label, h in (("sf", hsf2), ("so", h2)):
@@ -383,6 +461,12 @@ def diatomic_soc_increment(element: str, partner: str, cfg: LnXConfig, r: float,
             return {"status": f"GHF_{label}_NOT_CONVERGED"}
         out[label] = {"hf": g.e_tot}
         if "ccsd(t)" in methods:
+            try:
+                g, nfz = frozen_first_spinors(mol, ints, g, element, partner)
+            except ValueError as exc:
+                return {"status": f"FROZEN_CORE_UNDEFINED: {exc}"}
+            if nfz != 2 * valence_frozen_core_orbitals(mol):
+                return {"status": f"FROZEN_CORE_UNDEFINED: {nfz} != 2 x {valence_frozen_core_orbitals(mol)}"}
             c = ghf_cc(ints, h, g, nfz, virtual_cutoff=virtual_cutoff)
             out[label].update({"ccsd": g.e_tot + c["ccsd"], "ccsd(t)": g.e_tot + c["ccsd(t)"],
                                "n_virtual": c["n_virtual"]})
