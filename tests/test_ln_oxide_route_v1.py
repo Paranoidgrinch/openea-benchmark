@@ -163,3 +163,43 @@ def test_actinide_ionic_model():
     assert d_cfg.label() == "5f2[a3,2] 7s1 6d1[a1] ML=6 2S=4"
     # lanthanide labels (cache keys) unchanged
     assert d.LnXConfig((3, 2, 1, 0, -1, -2, -3), (3,), 1).label() == "4f8[a3,2,1,0,-1,-2,-3;b3] 6s1 ML=3 2S=7"
+
+
+def _core_mock(characters):
+    """Fake (mol, ints, res): one occupied orbital per character ('M' on the metal, 'X' on the
+    partner) in energy order, each a unit vector on its own AO of that atom."""
+    from types import SimpleNamespace
+    import numpy as np
+    n = len(characters)
+    metal = [j for j, ch in enumerate(characters) if ch == "M"]
+    partner = [j for j, ch in enumerate(characters) if ch != "M"]
+    coeff = np.zeros((n, n))
+    for ao, j in enumerate(metal + partner):      # metal AOs first, as on the first atom
+        coeff[ao, j] = 1.0
+    n_metal = len(metal)
+    mol = SimpleNamespace(nao_nr=lambda: n,
+                          aoslice_by_atom=lambda: np.array([[0, 0, 0, n_metal], [0, 0, n_metal, n]]))
+    energies = -np.arange(n, 0, -1, dtype=float)
+    res = SimpleNamespace(nocc=(n, n), mo_coeff=(coeff, coeff), mo_energy=(energies, energies))
+    return mol, SimpleNamespace(ovlp=np.eye(n)), res
+
+
+def test_core_valence_frozen_count_keeps_whole_shells():
+    """Orbital order of the aDZ SCFs (2026-12-02): TbCl has Cl 1s between Tb 2p and 3s, UO has
+    O 1s below U 4f; the frozen count reaches the highest required core orbital of either atom."""
+    from openea_benchmark.axial import ln_diatomic as d
+    tbcl = "MMMMMXMMMMMMMMMMMMMXXXXMMMMMMMMM"          # Tb 1s..2p, Cl 1s, Tb 3s..3d, 4s, 4p, Cl 2s 2p, Tb 4d ...
+    assert d.cv_frozen_count(*_core_mock(tbcl), "Tb", "Cl") == 15
+    uo = "M" * 23 + "X" + "M" * 12                    # U [Kr]4d10, O 1s, U 4f (7), 5s, 5p ...
+    assert d.cv_frozen_count(*_core_mock(uo), "U", "O") == 31
+    tbo = "M" * 14 + "X" + "M" * 10                   # Tb [Ar]3d10, O 1s, Tb 4s ...: unchanged 14
+    assert d.cv_frozen_count(*_core_mock(tbo), "Tb", "O") == 14
+    assert d.partner_cv_frozen("O") == 0 and d.partner_cv_frozen("Cl") == 1 and d.partner_cv_frozen("Br") == 5
+
+
+def test_gccsd_memory_counts_blocks_and_mo_vectors():
+    from openea_benchmark.axial.soc import GCCSD_OVERHEAD, gccsd_extra_memory_mb
+    blocks = 8.0 * (168 ** 4 + 2 * 20 * 168 ** 3) / 1e6
+    vectors = 6 * 8.0 * 2890 * 188 ** 2 / 1e6
+    assert gccsd_extra_memory_mb(20, 168, 2890, 188) == pytest.approx(GCCSD_OVERHEAD * blocks + vectors)
+    assert gccsd_extra_memory_mb(20, 168, None, 188) == pytest.approx(GCCSD_OVERHEAD * blocks)

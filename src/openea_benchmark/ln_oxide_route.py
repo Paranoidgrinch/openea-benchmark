@@ -153,13 +153,13 @@ def _basis_sizes(element: str, basis: str, cv: bool, so: bool, partner: str = "O
     """(AOs, frozen orbitals, electrons of the neutral) of Ln-X in this basis."""
     from pyscf import gto
     from .adaptive.stage3_execution import valence_frozen_core_orbitals
-    from .axial.ln_diatomic import cv_frozen_orbitals, partner_basis
+    from .axial.ln_diatomic import cv_frozen_orbitals, partner_basis, partner_cv_frozen
     from .axial.ln_oxide import _ln_basis
     mol = gto.M(atom=f"{element} 0 0 0; {partner} 0 0 {R_SCREEN_ANGSTROM}", verbose=0,
                 basis={element: _ln_basis(element, basis, uncontract=so, cv=cv),
                        partner: partner_basis(partner, basis, cv)},
                 spin=(gto.charge(element) + gto.charge(partner)) % 2)
-    nfz = cv_frozen_orbitals(element) if cv else valence_frozen_core_orbitals(mol)
+    nfz = cv_frozen_orbitals(element) + partner_cv_frozen(partner) if cv else valence_frozen_core_orbitals(mol)
     return mol.nao_nr(), nfz, mol.nelectron
 
 
@@ -174,13 +174,17 @@ def point_memory_mb(element: str, basis: str, cv: bool = False, so: bool = False
     cholesky = 6 * CHOLESKY_VECTORS_PER_AO * nao ** 3 * 8 / 1e6
     if so:
         # Virtual spinors below the 5 Eh cutoff ~ those of the contracted basis (TbO unc-aDZ:
-        # 137 kept, 2 x 107 contracted AOs - 73 electrons = 141); measured peak 17.1 GB.
+        # 137 kept, 2 x 107 contracted AOs - 73 electrons = 141; measured peak 17.1 GB).  UO
+        # unc-aDZ keeps 168 against 145 (peak 34 GB): the point raises its reservation to the
+        # exact GCCSD need once the GHF has fixed the kept spinors (axial.soc.ghf_cc), so this
+        # is the start reservation.  The MO Cholesky vectors are counted since 2026-12-02.
         if (element, basis, cv, False, partner) not in _SIZES:
             _SIZES[(element, basis, cv, False, partner)] = _basis_sizes(element, basis, cv, False, partner)
         nao_contracted = _SIZES[(element, basis, cv, False, partner)][0]
         nocc, nvir = nel + 1 - 2 * nfz, max(2 * nao_contracted - nel - 1, 1)
         gccsd = min(SO_GUARD_GB * 1e3, 8 * (nvir ** 4 + 2 * nocc * nvir ** 3) / 1e6)
-        return INTEGRAL_OVERHEAD * gccsd + cholesky + SO_BASE_MB
+        mo_vectors = 6 * CHOLESKY_VECTORS_PER_AO * nao * (nocc + nvir) ** 2 * 8 / 1e6
+        return INTEGRAL_OVERHEAD * gccsd + mo_vectors + cholesky + SO_BASE_MB
     n = nao - nfz
     from .axial.cc import symcc_engine
     if symcc_engine():

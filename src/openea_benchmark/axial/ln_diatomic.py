@@ -73,6 +73,43 @@ def cv_frozen_orbitals(element: str) -> int:
     return F_SERIES[series_of(element)].cv_frozen
 
 
+def partner_cv_frozen(partner: str) -> int:
+    """Partner orbitals frozen in the core-valence point: the shells below the one its
+    aug-cc-pwCVnZ set correlates (first row 1s correlated: none; second row 2s2p: 1s; third
+    row 3s3p3d: [Ne])."""
+    z = Z[partner]
+    if z <= 10:
+        return 0
+    if z <= 18:
+        return 1
+    if z <= 36:
+        return 5
+    raise ValueError(f"{partner}: no core-valence partner model beyond Kr")
+
+
+def cv_frozen_count(mol, ints, res, element: str, partner: str) -> int:
+    """Frozen orbitals (lowest by energy, as the CC codes freeze them) of the core-valence point:
+    every orbital up to the highest of the metal's frozen core shells (``FSeries.cv_frozen``
+    lowest orbitals on the metal by Mulliken weight) and the partner's (``partner_cv_frozen``),
+    the larger count of the two spins.  The plain metal count split shells (2026-12-02):
+    TbCl froze Cl 1s (between Tb 2p and 3s) and only 4 of the 5 Tb 3d; UO froze O 1s (below
+    U 4f) and only 6 of the 7 U 4f.  Now TbCl freezes 15, UO 31 (O 1s frozen with the 4f below
+    the correlated U 5s5p5d); LnO / LnF are unchanged (O 1s, F 1s above Ln 3d)."""
+    on_metal = np.arange(mol.nao_nr()) < mol.aoslice_by_atom()[0][3]
+    n_metal, n_partner = cv_frozen_orbitals(element), partner_cv_frozen(partner)
+    count = 0
+    for spin in (0, 1):
+        nocc = res.nocc[spin]
+        c = res.mo_coeff[spin][:, :nocc]
+        w = np.einsum("pj,pj->j", c[on_metal], (ints.ovlp @ c)[on_metal])
+        order = [int(j) for j in np.argsort(res.mo_energy[spin][:nocc], kind="stable")]
+        if order != list(range(nocc)):
+            raise ValueError("occupied orbitals not in energy order: the CC codes freeze the first columns")
+        need = [j for j in order if w[j] > 0.5][:n_metal] + [j for j in order if w[j] <= 0.5][:n_partner]
+        count = max(count, 1 + max(need, default=-1))
+    return count
+
+
 def closed_per_m(n_core_electrons: int) -> dict[int, int]:
     """Doubly occupied orbitals per m of a noble-gas core."""
     occ: dict[int, int] = {}
@@ -306,9 +343,11 @@ def diatomic_point(element: str, partner: str, cfg: LnXConfig, r: float, x: str 
             nfz = valence_frozen_core_orbitals(mol)
             point.correlation = axial_cc(ints, res, mol.nelectron, nfz, methods, diagnostics=point.cc_diagnostics)
             if cv:
+                nfz_cv = cv_frozen_count(mol, ints, res, element, partner)
+                point.cc_diagnostics["frozen_valence"] = nfz
+                point.cc_diagnostics["frozen_core_valence"] = nfz_cv
                 point.correlation = {**{f"val_{k}": v for k, v in point.correlation.items()},
-                                     **{f"cv_{k}": v for k, v in axial_cc(ints, res, mol.nelectron,
-                                                                          F_SERIES[cfg.series].cv_frozen,
+                                     **{f"cv_{k}": v for k, v in axial_cc(ints, res, mol.nelectron, nfz_cv,
                                                                           methods).items()}}
             point.cc_status = "CONVERGED"
         except CCNotConverged as exc:

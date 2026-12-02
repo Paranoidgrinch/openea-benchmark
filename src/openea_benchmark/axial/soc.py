@@ -191,10 +191,6 @@ def ghf_cc(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, nfrozen: i
     integrals built from the axial (Cholesky or dense) integrals.  ``virtual_cutoff``
     (Eh): virtual spinors above it are dropped (tight primitives of an uncontracted basis;
     the same cutoff in both Hamiltonians of an increment)."""
-    from pyscf import cc, gto, scf
-    from pyscf.cc import gccsd
-    from .cholesky import AxialCholesky, mo_block
-    n = ints.hcore.shape[0]
     nkeep = ghf.mo_coeff.shape[1]
     if virtual_cutoff is not None:
         nkeep = ghf.nocc + int(np.sum(ghf.mo_energy[ghf.nocc:] < virtual_cutoff))
@@ -205,6 +201,37 @@ def ghf_cc(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, nfrozen: i
     if need_gb > max_memory_gb:
         raise MemoryError(f"GCCSD integrals need {need_gb:.0f} GB (> {max_memory_gb:.0f}): "
                           f"{nmo - nocc} virtual spinors; lower virtual_cutoff")
+    # The kept virtual count is known only now (UO unc-aDZ: 168 spinors below 5 Eh against 145
+    # from the contracted basis, peak 34 GB against 24 GB reserved): the point's reservation
+    # becomes its resident memory plus what GCCSD(T) adds, waiting at the memory gate if it grows.
+    import os
+    from ..point_pool import _rss_mb, core_slot
+    from .cholesky import AxialCholesky as _Chol
+    nvec = ints.eri.nvec if isinstance(ints.eri, _Chol) else None
+    rss = _rss_mb(os.getpid()) or 0.0
+    with core_slot(reserve_mb=rss + gccsd_extra_memory_mb(nocc, nmo - nocc, nvec, nmo)):
+        return _ghf_cc_run(ints, h2, ghf, c, nocc, nmo, with_t, conv_tol)
+
+
+GCCSD_OVERHEAD = 1.4     # smaller integral blocks, amplitudes and PySCF temporaries
+
+
+def gccsd_extra_memory_mb(nocc: int, nvir: int, nvec: int | None, nmo: int) -> float:
+    """Memory GCCSD(T) adds on top of the GHF: the antisymmetrized integral blocks (vvvv, ovvv
+    and the (T) view of ovvv dominate, GCCSD_OVERHEAD for the rest) and, with Cholesky
+    integrals, the six MO vector arrays (alpha / beta real and imaginary parts and their sums)
+    held while the blocks are built (UO unc-aDZ: 2890 x 188^2 doubles each)."""
+    blocks = 8.0 * (nvir ** 4 + 2 * nocc * nvir ** 3) / 1e6
+    vectors = 6 * 8.0 * nvec * nmo ** 2 / 1e6 if nvec else 0.0
+    return GCCSD_OVERHEAD * blocks + vectors
+
+
+def _ghf_cc_run(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, c: np.ndarray, nocc: int, nmo: int,
+                with_t: bool, conv_tol: float) -> dict:
+    from pyscf import cc, gto, scf
+    from pyscf.cc import gccsd
+    from .cholesky import AxialCholesky, mo_block
+    n = ints.hcore.shape[0]
     f_ao, _ = ghf_fock(ints, h2, ghf.mo_coeff[:, :ghf.nocc] @ ghf.mo_coeff[:, :ghf.nocc].T)
     fock = c.T @ f_ao @ c
     ca, cb = c[:n], c[n:]
