@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 """Patch 49: post-CCSD(T) layer (fake CCpy points)."""
 from types import SimpleNamespace
@@ -479,3 +481,18 @@ def test_workflow_requires_the_quadruples_basis_for_full_runs(capsys):
     assert "--quadruples-basis" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         workflow.main(["--atoms", "O", "H", "--quadruples-basis", "cc-pvtz"])
+
+
+def test_fno_is_off_unless_openea_fno_is_one():
+    import os
+    import subprocess
+    import sys
+    code = "import openea_benchmark.post_ccsd_t_stage as m; print(m.FNO_BEYOND_TRIPLES)"
+    for value, expected in ((None, "False"), ("0", "False"), ("1", "True")):
+        env = {k: v for k, v in os.environ.items() if k != "OPENEA_FNO"}
+        # the module under test, not the venv's installed checkout
+        env["PYTHONPATH"] = str(Path(post_ccsd_t_stage.__file__).resolve().parents[1])
+        if value is not None:
+            env["OPENEA_FNO"] = value
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        assert out.stdout.strip().splitlines()[-1] == expected

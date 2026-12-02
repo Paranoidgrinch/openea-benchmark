@@ -39,13 +39,15 @@ BrO, IO); CR-CC(2,4)-CR-CC(2,3) is no substitute (NH, SH, OH: 0.05-0.1 eV off wi
 the wrong sign; CCpy's CR-CC(3,4) is closed-shell only).  On a machine with enough
 memory the exact CCSDTQ runs as before.
 
-Route A (2026-11-06): before falling back to that allowance, the quadruples increment
-E(CCSDTQ) - E(CCSDT) is computed in frozen-natural-orbital spaces of the last quadruples
-basis at two truncation levels (``fno_increment``; the larger space is as large as the
-CCSDTQ memory limit allows); status CLEARED_FNO_CCSDTQ, bound = level change + the
-relative quadruples bound.  PO cc-pVDZ: 8 / 12 virtual NOs (DMRG prototype, same
-spaces) gave -0.0083 / -0.0091 eV against exact CCSDTQ - CCSDT -0.0084 eV.  The
-allowance remains the fallback when an FNO point fails.
+Route A (2026-11-06, OFF by default since 2026-12-02, OPENEA_FNO=1 enables it): before
+falling back to that allowance, the quadruples increment E(CCSDTQ) - E(CCSDT) is computed
+in frozen-natural-orbital spaces of the last quadruples basis at two truncation levels
+(``fno_increment``; the larger space is as large as the CCSDTQ memory limit allows);
+status CLEARED_FNO_CCSDTQ, bound = level change + the relative quadruples bound.  PO
+cc-pVDZ: 8 / 12 virtual NOs (DMRG prototype, same spaces) gave -0.0083 / -0.0091 eV
+against exact CCSDTQ - CCSDT -0.0084 eV, but in verify_v1 the two truncation levels
+differed by 0.036 eV (ScO) and 0.050 eV (CuO), so the increment carries no more
+information than the allowance.  The allowance is the default.
 """
 from __future__ import annotations
 
@@ -258,9 +260,11 @@ def quadruples_candidates(policy: "PostCCSDTStagePolicy", choice: str) -> tuple[
 # (verify_v1 |Delta_T| + |Delta_Q| <= 0.042 eV: IO 0.041, BrO 0.032, CuO aDZ 0.027).
 POST_CC_ALLOWANCE_EV = 0.05
 # Route A: when CCSDTQ does not fit, E(CCSDTQ) - E(CCSDT) in frozen natural orbitals
-# (fno_increment) replaces the quadruples allowance.  Not a policy field: the policy is
-# part of every post-CC point signature.  OPENEA_FNO=0 disables it.
-FNO_BEYOND_TRIPLES = os.environ.get("OPENEA_FNO", "1") != "0"
+# (fno_increment) would replace the quadruples allowance.  Off by default (2026-12-02);
+# OPENEA_FNO=1 enables it.  Not a policy field: the policy is part of every post-CC point
+# signature.  The stage is reassembled from cached points on every run, so switching it
+# off turns earlier CLEARED_FNO_CCSDTQ results into the allowance without recomputation.
+FNO_BEYOND_TRIPLES = os.environ.get("OPENEA_FNO", "0") == "1"
 # CCSDT as CCpy CC(P) over every symmetry-allowed triple (cc_pspace.py): the same equations
 # as the dense ``ccsdt`` (CN aDZ/cc-pVDZ to 1e-10 Eh), amplitudes packed (a<b<c, i<j<k) and
 # only triples of the reference symmetry, so the point stays in core.  CN 2Sigma+ aTZ C2v,
