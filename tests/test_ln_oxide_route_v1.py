@@ -49,10 +49,10 @@ def test_route_selection():
     assert rb.route_b_element("Tb", "O") == "Tb" and rb.route_b_element("O", "Pr") == "Pr"
     assert rb.route_b_element("La", "O") is None and rb.route_b_element("Lu", "O") is None
     assert rb.route_b_element("Pr", "F") == "Pr" and rb.route_b_pair("H", "Tb") == ("Tb", "H")
-    assert rb.route_b_unavailable("Pr", "Li").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_unavailable("Pr", "Fe").startswith("ROUTE_B_NOT_AVAILABLE")
     assert rb.route_b_pair("U", "O") == ("U", "O") and rb.route_b_pair("Cl", "Pa") == ("Pa", "Cl")
     assert rb.route_b_unavailable("U", "O") is None
-    assert rb.route_b_unavailable("U", "Li").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_unavailable("U", "Fe").startswith("ROUTE_B_NOT_AVAILABLE")
     assert rb.route_b_pair("Th", "O") is None and rb.route_b_pair("Ac", "O") is None
     assert rb.route_b_unavailable("Th", "O") is None and rb.route_b_unavailable("O", "H") is None
 
@@ -104,8 +104,8 @@ def test_unconverged_configuration_close_in_scf_blocks(tmp_path, monkeypatch):
 
 def test_workflow_fails_closed_for_open_f_pairs_outside_the_model(tmp_path):
     from openea_benchmark.workflow import main
-    assert main(["--atoms", "Pr", "Li", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
-    verdict = json.loads((tmp_path / "PrLi" / "final_verdict.json").read_text())
+    assert main(["--atoms", "Pr", "Fe", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
+    verdict = json.loads((tmp_path / "PrFe" / "final_verdict.json").read_text())
     assert verdict["final_verdict"]["outcome"] == "UNRESOLVED"
     assert verdict["final_verdict"]["blocking"][0].startswith("ROUTE_B_NOT_AVAILABLE")
 
@@ -215,7 +215,7 @@ def test_frozen_core_is_chosen_per_atom_not_as_the_lowest_n():
     tbi = "M" * 14 + "X" * 14 + "M" * 9 + "X" * 4 + "M" + "X" * 5 + "M" * 3
     frozen, nfz = _frozen_original_columns(tbi, "Tb", "I")
     assert nfz == 46 and 41 not in frozen and len(frozen) == 46
-    assert d.partner_cv_frozen("O") == 0 and d.partner_cv_frozen("Cl") == 1 and d.partner_cv_frozen("Br") == 5
+    assert d.partner_cv_frozen("O") == 0 and d.partner_cv_frozen("Cl") == 1 and d.partner_cv_frozen("Br") == 14   # no aug-cc-pwCVnZ for Br: core stays frozen
     assert d.partner_cv_frozen("I") == 14 and d.frozen_core_counts("Tb", "I") == (23, 23)
 
 
@@ -241,3 +241,87 @@ def test_gccsd_memory_counts_blocks_and_mo_vectors():
     vectors = 6 * 8.0 * 2890 * 188 ** 2 / 1e6
     assert gccsd_extra_memory_mb(20, 168, 2890, 188) == pytest.approx(GCCSD_OVERHEAD * blocks + vectors)
     assert gccsd_extra_memory_mb(20, 168, None, 188) == pytest.approx(GCCSD_OVERHEAD * blocks)
+
+
+def test_rest_configuration_reproduces_the_ionic_occupation():
+    """TbO 4f8 6s1 as a rest configuration (O valence + 6s by m block) has the ionic model's
+    occupation, charge, M_L and spin; the label marks the rest."""
+    from openea_benchmark.axial import ln_diatomic as d
+    f8 = (3, 2, 1, 0, -1, -2, -3)
+    ionic = d.LnXConfig(f8, (3,), 1, 0)
+    rest = d.LnXConfig(f8, (3,), rest=((-1, 1, 1), (0, 3, 2), (1, 1, 1)))
+    assert d.molecular_occupation(rest, "O", "Tb") == d.molecular_occupation(ionic, "O")
+    assert d.molecular_charge("Tb", "O", rest) == 0 == d.molecular_charge("Tb", "O", ionic)
+    assert rest.m_l == ionic.m_l == 3 and rest.spin == ionic.spin == 7 and rest.n_rest == 9
+    assert rest.label() == "4f8[a3,2,1,0,-1,-2,-3;b3] v[-1:1/1 0:3/2 1:1/1] ML=3 2S=7"
+    assert d.rest_electrons("Tb", "O", 0, 8) == 9 and d.rest_electrons("Tb", "Li", -1, 9) == 4
+    assert d.noble_core(3) == 2 and d.noble_core(29) == 18 and d.core_per_m("Tb", "Li")[0] == 12
+
+
+def test_rest_scout_occupation_steps():
+    from openea_benchmark.axial import rest_scout as rs
+    assert rs.initial_rest(5, 4) == ((-1, 1, 1), (0, 3, 2), (1, 1, 1))
+    assert rs.move_electron(((0, 3, 2), (1, 1, 1), (-1, 1, 1)), 0, 0, 2) == ((-1, 1, 1), (0, 2, 2), (1, 1, 1), (2, 1, 0))
+    assert rs.rest_spins(9) == [(5, 4), (6, 3)] and rs.rest_spins(2) == [(1, 1), (2, 0)]
+
+
+def fake_scout(element, partner, charge, nf, r):
+    """All rest electrons in sigma, unpaired ones alpha (the aufbau scout's record format)."""
+    from openea_benchmark.axial import ln_diatomic as d
+    from openea_benchmark.axial.rest_scout import rest_spins
+    fa, fb = d.f_arrangements(nf)[0]
+    n_rest = d.rest_electrons(element, partner, charge, nf)
+    sectors = []
+    for na, nb in rest_spins(n_rest)[:1]:
+        cfg = d.LnXConfig(fa, fb, rest=((0, na, nb),))
+        sectors.append({"status": "AUFBAU", "n_rest": [na, nb], "visited": [],
+                        "selected": {"rest": [[0, na, nb]], "label": cfg.label(), "e_scf": -100.0 + 0.1 * abs(nf - 9)}})
+    return {"element": element, "partner": partner, "charge": charge, "nf": nf, "r": r, "basis": "D",
+            "f_alpha": list(fa), "f_beta": list(fb), "n_rest": n_rest, "sectors": sectors, "core": 54}
+
+
+def fake_point_aufbau(spec):
+    """TbLi: f9 lowest for both charges, wells at 3.00 / 3.06 A, EA ~ 0.54 eV before corrections."""
+    from openea_benchmark.axial import ln_diatomic as d
+    rec = {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "seconds": 0.0}
+    if spec.so:
+        return {**rec, "status": "COMPLETED", "delta_so_hartree": -0.002, "delta_so_hf_hartree": -0.0019,
+                "omega_twice": 1}
+    cfg = rb._config(spec)
+    anion = d.molecular_charge(spec.element, spec.partner, cfg) == -1
+    e = (-100.0 - (0.02 if anion else 0.0) + 0.004 * (cfg.nf == 9 and 6 - cfg.m_l) + 0.2 * abs(cfg.nf - 9)
+         + 0.3 * (spec.r - (3.06 if anion else 3.00)) ** 2)
+    if not spec.methods:
+        return {**rec, "status": "COMPLETED", "e_scf": e + 0.5, "scf_converged": True, "correlation": {},
+                "f_purity": {"a3": 1.0}, "scf_model": "frozen_f" if spec.freeze_f else "free"}
+    corr = {"ccsd(t)": -0.5}
+    if "ccsdt" in spec.methods:
+        corr["ccsdt"] = -0.5005
+    if spec.cv:
+        corr = {"val_ccsd(t)": -0.5, "cv_ccsd(t)": -0.6}
+    return {**rec, "status": "COMPLETED", "e_scf": e + 0.5, "scf_converged": True, "correlation": corr,
+            "f_purity": {"a3": 1.0}, "scf_model": "free"}
+
+
+def test_aufbau_partner_route_end_to_end_with_fake_points(tmp_path):
+    assert rb.partner_model("Li") == "aufbau" and rb.partner_model("O") == "ionic" and rb.partner_model("Fe") is None
+    assert rb.route_b_pair("Li", "Tb") == ("Tb", "Li") and rb.scout_f_counts("Tb", "Li", 0) == [8, 9, 10]
+    assert rb.covalent_distance("Tb", "Li") == pytest.approx(3.22, abs=0.011)
+    rec = rb.run_route_b(element="Tb", partner="Li", output_dir=tmp_path / "rb", point_fn=fake_point_aufbau,
+                         scout_fn=fake_scout)
+    assert rec["status"] == "CLEARED" and rec["partner_model"] == "aufbau"
+    assert rec["screen_distance"]["r_screen"] == pytest.approx(3.0, abs=0.021)
+    sel = {role: c["selection"]["selected"]["label"] for role, c in rec["charges"].items()}
+    assert sel["neutral"].startswith("4f9[") and " v[0:" in sel["neutral"] and sel["anion"].startswith("4f9[")
+    assert len(rec["scouts"]) == 6 and all(s["status"] == "COMPLETED" for s in rec["scouts"])
+    assert 0.3 < rec["ea0_ev"] < 0.8
+    cached = {p.name for p in (tmp_path / "rb" / "points").iterdir() if p.name.startswith("scout_")}
+    assert f"scout_TbLi_q-1_f9_{rec['screen_distance']['r_screen']:.4f}.json" in cached
+
+
+def test_partner_core_correlated_only_with_a_core_valence_basis():
+    from openea_benchmark.axial import ln_diatomic as d
+    assert d.partner_core_basis("O") and d.partner_cv_frozen("O") == 0
+    assert not d.partner_core_basis("Li") and d.partner_cv_frozen("Li") == d.frozen_core_counts("Tb", "Li")[1] == 1
+    assert d.partner_uses_ano("K") and d.partner_cv_frozen("K") == 5      # no aug-cc-pVnZ: ANO-RCC (core functions)
+    assert d.partner_basis("Br", "T", cv=True) == "aug-cc-pvtz" and d.partner_basis("Cl", "T", cv=True) == "aug-cc-pwcvtz"

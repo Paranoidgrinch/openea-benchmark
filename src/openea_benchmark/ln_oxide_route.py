@@ -65,6 +65,13 @@ LANTHANIDES_ALL = ("La",) + ROUTE_B_LANTHANIDES + ("Lu",)
 ACTINIDES = ("Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr")
 ROUTE_B_ACTINIDES = ACTINIDES[2:]
 ROUTE_B_ELEMENTS = ROUTE_B_LANTHANIDES + ROUTE_B_ACTINIDES
+# Partners without the ionic model (2026-12-02): electropositive and covalent main-group elements
+# up to Xe (all-electron bases: aug-cc-pVnZ to Kr, ANO-RCC-VnZP beyond).  Their configurations
+# come from the aufbau scout (``axial.rest_scout``): per f count the non-f electrons are placed by
+# the aufbau principle over the m blocks, no charge transfer assumed.
+GENERAL_PARTNERS = ("Li", "Na", "K", "Rb", "Be", "Mg", "Ca", "Sr", "B", "Al", "Ga", "In", "C", "Si", "Ge", "Sn")
+SCOUT_F_BELOW = 3           # f counts N-3 .. N-1 (N: metal electrons beyond its noble-gas core)
+SCAN_HALF_WIDTH_ANGSTROM = 0.7   # aufbau partners: frozen-f scan R_cov +- this, 0.1 A steps
 
 R_SCREEN_ANGSTROM = 1.82          # LnO screen distance; the aTZ walk finds R_e from here
 # Ln-X beyond the monoxides (2026-12-01): the screen distance comes from a frozen-f aDZ SCF scan of
@@ -93,12 +100,20 @@ SO_BASE_MB = 6000                # GHF spinor Fock builds and buffers (TbO unc-a
 POINT_LIMIT_MB = 210000          # same per-point limit as the post-CC layer
 
 
-def route_b_pair(atom_a: str, atom_b: str) -> tuple[str, str] | None:
-    """(f element, partner) of a pair Route B treats: Ce-Yb or Pa-Lr with an electronegative
-    main-group partner of the ionic model (``axial.ln_diatomic.PARTNER_ACCEPTS``), else None."""
+def partner_model(partner: str) -> str | None:
+    """"ionic" (closed-shell anion partner, ``PARTNER_ACCEPTS``), "aufbau" (GENERAL_PARTNERS) or None."""
     from .axial.ln_diatomic import PARTNER_ACCEPTS
+    if partner in PARTNER_ACCEPTS:
+        return "ionic"
+    return "aufbau" if partner in GENERAL_PARTNERS else None
+
+
+def route_b_pair(atom_a: str, atom_b: str) -> tuple[str, str] | None:
+    """(f element, partner) of a pair Route B treats: Ce-Yb or Pa-Lr with a main-group partner of
+    the ionic model (``axial.ln_diatomic.PARTNER_ACCEPTS``) or of the aufbau scout
+    (GENERAL_PARTNERS), else None."""
     for ln, x in ((atom_a, atom_b), (atom_b, atom_a)):
-        if ln in ROUTE_B_ELEMENTS and x in PARTNER_ACCEPTS:
+        if ln in ROUTE_B_ELEMENTS and partner_model(x):
             return ln, x
     return None
 
@@ -117,8 +132,9 @@ def route_b_unavailable(atom_a: str, atom_b: str) -> str | None:
         return None
     from .axial.ln_diatomic import PARTNER_ACCEPTS
     return (f"ROUTE_B_NOT_AVAILABLE: open-f element {open_f[0]}: route B covers Ce-Yb and Pa-Lr with "
-            f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model); not yet two open shells "
-            f"or electropositive/covalent partners")
+            f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model) and {'/'.join(GENERAL_PARTNERS)} "
+            f"(aufbau scout); not yet two open shells (f-element, transition-metal partners) or "
+            f"partners beyond Xe")
 
 
 def screen_candidates(element: str, charge: int, partner: str = "O"):
@@ -201,7 +217,10 @@ def point_memory_mb(element: str, basis: str, cv: bool = False, so: bool = False
 
 def _config(spec: PointSpec):
     from .axial.ln_diatomic import LnXConfig
-    return LnXConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()})
+    fields = {k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()}
+    if fields.get("rest"):
+        fields["rest"] = tuple(tuple(int(x) for x in t) for t in fields["rest"])
+    return LnXConfig(**fields)
 
 
 def compute_point(spec: PointSpec) -> dict:
@@ -268,15 +287,106 @@ def f_arrangement_unique(cfg) -> bool:
     return count == 1
 
 
-def screen_distance(element: str, partner: str, cache: Path, fn) -> dict:
-    """Screen distance: frozen-f aDZ SCF scan (R_SCAN_ANGSTROM) of one neutral configuration
-    (6s^1 without 5d where possible), parabola through the lowest point and its neighbours,
-    rounded to the walk step."""
-    cfgs = screen_candidates(element, 0, partner)
-    ref = (next((c for c in cfgs if c.nd == 0 and c.ns == 1), None)
-           or next((c for c in cfgs if c.nd == 0), None) or cfgs[0])
+def scout_f_counts(element: str, partner: str, charge: int) -> list[int]:
+    """f counts N-SCOUT_F_BELOW .. N-1 of the aufbau scout (N: metal electrons beyond its core)."""
+    from .axial.ln_diatomic import F_SERIES, Z, rest_electrons, series_of
+    n = Z[element] - F_SERIES[series_of(element)].core
+    return [nf for nf in range(n - SCOUT_F_BELOW, n) if 0 <= nf <= 14 and rest_electrons(element, partner, charge, nf) >= 0]
+
+
+def covalent_distance(element: str, partner: str) -> float:
+    """Sum of the covalent radii (Angstrom), rounded to the walk step: the scout distance."""
+    from pyscf.data import elements, radii
+    from pyscf.lib.parameters import BOHR
+    r = sum(radii.COVALENT[elements.charge(el)] * BOHR for el in (element, partner))
+    return round(round(r / WALK_STEP_ANGSTROM) * WALK_STEP_ANGSTROM, 4)
+
+
+def scout_task(element: str, partner: str, charge: int, nf: int, r: float, cache: str, scout_fn=None) -> dict:
+    """One aufbau scout (``axial.rest_scout.scout_f_count``), cached as JSON; a failure is
+    returned but not cached."""
+    path = Path(cache) / f"scout_{element}{partner}_q{charge}_f{nf}_{r:.4f}.json"
+    if path.is_file():
+        return json.loads(path.read_text())
+    t0 = time.time()
+    try:
+        if scout_fn is None:
+            from .axial.rest_scout import scout_f_count
+            scout_fn = scout_f_count
+        rec = {"status": "COMPLETED", **scout_fn(element, partner, charge, nf, r)}
+    except Exception as exc:  # noqa: BLE001 - recorded, the screen goes on without this f count
+        return {"status": "FAILED", "error": repr(exc), "charge": charge, "nf": nf, "r": r}
+    rec["seconds"] = time.time() - t0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec, default=float))
+    return rec
+
+
+def run_scouts(element: str, partner: str, charges, r: float, cache: Path, scout_fn=None, nfs=None) -> list[dict]:
+    from .point_pool import run_parallel
+    jobs = [(element, partner, q, nf, round(r, 4), str(cache), scout_fn)
+            for q in charges for nf in (nfs if nfs is not None else scout_f_counts(element, partner, q))]
+    return run_parallel(scout_task, jobs, reserve_mb=[point_memory_mb(element, "D", partner=partner)] * len(jobs))
+
+
+def _mirror(cfg):
+    from dataclasses import replace
+    return replace(cfg, f_alpha=tuple(sorted((-m for m in cfg.f_alpha), reverse=True)),
+                   f_beta=tuple(sorted((-m for m in cfg.f_beta), reverse=True)),
+                   rest=tuple(sorted((-m, a, b) for m, a, b in cfg.rest)))
+
+
+def scout_configurations(element: str, partner: str, charge: int, scouts) -> list:
+    """Every Hund f arrangement of a scouted f count with each rest sector the scout selected
+    for it (one of each mirror pair M_L, -M_L, the one with M_L >= 0)."""
+    from .axial.ln_diatomic import LnXConfig, f_arrangements, molecular_charge, series_of
+    series, out, seen = series_of(element), [], set()
+    for rec in scouts:
+        if rec.get("status") != "COMPLETED" or rec.get("charge") != charge:
+            continue
+        for sec in rec.get("sectors", ()):
+            sel = sec.get("selected")
+            if not sel:
+                continue
+            rest = tuple(tuple(int(x) for x in t) for t in sel["rest"])
+            for fa, fb in f_arrangements(rec["nf"]):
+                cfg = LnXConfig(tuple(fa), tuple(fb), series=series, rest=rest)
+                mirror = _mirror(cfg)
+                key = min(cfg.label(), mirror.label())
+                if key in seen:
+                    continue
+                seen.add(key)
+                cfg = cfg if cfg.m_l >= 0 else mirror
+                if molecular_charge(element, partner, cfg) == charge:
+                    out.append(cfg)
+    return out
+
+
+def scout_reference(element: str, partner: str, scouts):
+    """Lowest selected sector of the neutral scouts with its maximum-M_L f determinant."""
+    from .axial.ln_diatomic import LnXConfig, series_of
+    best = None
+    for rec in scouts:
+        if rec.get("status") != "COMPLETED" or rec.get("charge") != 0:
+            continue
+        for sec in rec.get("sectors", ()):
+            sel = sec.get("selected")
+            if sel and (best is None or sel["e_scf"] < best[0]):
+                best = (sel["e_scf"], LnXConfig(tuple(rec["f_alpha"]), tuple(rec["f_beta"]), series=series_of(element),
+                                                rest=tuple(tuple(int(x) for x in t) for t in sel["rest"])))
+    return None if best is None else best[1]
+
+
+def screen_distance(element: str, partner: str, cache: Path, fn, ref=None, grid=R_SCAN_ANGSTROM) -> dict:
+    """Screen distance: frozen-f aDZ SCF scan (``grid``) of one neutral configuration (ionic
+    model: 6s^1 without 5d where possible; aufbau partners: the scout's lowest sector), parabola
+    through the lowest point and its neighbours, rounded to the walk step."""
+    if ref is None:
+        cfgs = screen_candidates(element, 0, partner)
+        ref = (next((c for c in cfgs if c.nd == 0 and c.ns == 1), None)
+               or next((c for c in cfgs if c.nd == 0), None) or cfgs[0])
     specs = [PointSpec(element, asdict(ref), r, "D", methods=(), freeze_f=True, partner=partner)
-             for r in R_SCAN_ANGSTROM]
+             for r in grid]
     pts = {s_.r: float(rec["e_scf"]) for s_, rec in zip(specs, _run_points(specs, cache, fn))
            if rec["status"] == "COMPLETED" and rec.get("e_scf") is not None}
     if len(pts) < 3:
@@ -298,12 +408,13 @@ def screen_distance(element: str, partner: str, cache: Path, fn) -> dict:
 
 
 def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O",
-                  r_screen: float = R_SCREEN_ANGSTROM) -> dict:
+                  r_screen: float = R_SCREEN_ANGSTROM, cfgs=None) -> dict:
     """Steps 1-2 for one charge: SCF of every configuration (free, frozen-f where the free SCF
     slides 4f -> 5d or fails), the SCREEN_KEEP_PER_F lowest of each f count within
     SCREEN_SCF_WINDOW_EV go to CCSD(T)/aDZ; candidates within the window; configurations that
     converge nowhere block unless their SCF lies UNCONVERGED_SCF_MARGIN_EV above."""
-    cfgs = screen_candidates(element, charge, partner)
+    if cfgs is None:
+        cfgs = screen_candidates(element, charge, partner)
 
     def spec(c, freeze, methods=("ccsd(t)",)):
         return PointSpec(element, asdict(c), r_screen, "D", methods=methods, freeze_f=freeze, partner=partner)
@@ -321,10 +432,10 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
             scf[c.label()] = (c, True, float(rec["e_scf"]))
     no_scf = [c.label() for c in cfgs if c.label() not in scf]
     by_f: dict[int, list] = {}
-    for c, freeze, e in scf.values():
+    for c, freeze, e in scf.values():   # aufbau partners too: all rest sectors of one f count together
         by_f.setdefault(c.nf, []).append((e, c, freeze))
     kept, pruned = [], []
-    for nf, items in sorted(by_f.items()):
+    for _, items in sorted(by_f.items()):
         items.sort(key=lambda t: t[0])
         e_min = items[0][0]
         for rank, (e, c, freeze) in enumerate(items):
@@ -516,7 +627,7 @@ def assemble(neutral: Mapping[str, Any], anion: Mapping[str, Any], sel_n: Mappin
 
 
 def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec], dict] = compute_point,
-                partner: str = "O") -> dict:
+                partner: str = "O", scout_fn=None) -> dict:
     """The whole route for one Ln-X pair; writes route_b.json and returns the record."""
     from pyscf.data.elements import COMMON_ISOTOPE_MASSES, charge as z_of
     output_dir = Path(output_dir)
@@ -534,15 +645,43 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         (output_dir / "route_b.json").write_text(json.dumps(record, indent=1, default=float))
         return record
 
-    print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan)", flush=True)
-    scan = screen_distance(element, partner, cache, point_fn)
+    model = partner_model(partner)
+    record["partner_model"] = model
+    scouts: list = []
+    if model == "aufbau":
+        r_cov = covalent_distance(element, partner)
+        print(f"[ROUTE B] {element}{partner}: aufbau scout at R_cov = {r_cov:.2f} A", flush=True)
+        from .axial.ln_diatomic import F_SERIES, Z, series_of
+        n_valence = Z[element] - F_SERIES[series_of(element)].core
+        first = run_scouts(element, partner, (0,), r_cov, cache, scout_fn, nfs=[n_valence - 2])
+        ref = scout_reference(element, partner, first)
+        if ref is None:
+            return done(status="UNRESOLVED", reason=f"aufbau scout at R_cov failed: {first}")
+        grid = tuple(round(r_cov + 0.1 * i, 2) for i in range(-round(SCAN_HALF_WIDTH_ANGSTROM / 0.1),
+                                                              round(SCAN_HALF_WIDTH_ANGSTROM / 0.1) + 1))
+        print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan of {ref.label()})", flush=True)
+        scan = screen_distance(element, partner, cache, point_fn, ref=ref, grid=grid)
+    else:
+        print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan)", flush=True)
+        scan = screen_distance(element, partner, cache, point_fn)
     record["screen_distance"] = scan
     r_screen = scan["r_screen"]
+    if model == "aufbau":
+        print(f"[ROUTE B] {element}{partner}: aufbau scouts at R = {r_screen:.2f} A", flush=True)
+        scouts = run_scouts(element, partner, (0, -1), r_screen, cache, scout_fn)
+        record["scouts"] = [{k: v for k, v in rec.items() if k != "sectors"} | {
+            "sectors": [{"n_rest": sec["n_rest"], "status": sec["status"],
+                         "selected": (sec.get("selected") or {}).get("label"),
+                         "e_scf": (sec.get("selected") or {}).get("e_scf")} for sec in rec.get("sectors", ())]}
+            for rec in scouts]
 
     def chain(role: str, q: int) -> dict:
         """Screen, selection and R_e energies of one charge (the two charges run side by side)."""
         print(f"[ROUTE B] {element}{partner} {role}: configuration screen at R = {r_screen:.2f} A", flush=True)
-        out = {"screen": screen_charge(element, q, cache, point_fn, partner, r_screen)}
+        cfgs = scout_configurations(element, partner, q, scouts) if model == "aufbau" else None
+        if cfgs is not None and not cfgs:
+            return {"status": "UNRESOLVED", "reason": f"aufbau scout: no configuration for charge {q}"}
+        out = {"screen": screen_charge(element, q, cache, point_fn, partner, r_screen, cfgs=cfgs)}
         if out["screen"]["status"] != "SCREENED":
             return {**out, "status": "UNRESOLVED",
                     "reason": f"screen: {out['screen'].get('blocking') or out['screen']['status']}"}

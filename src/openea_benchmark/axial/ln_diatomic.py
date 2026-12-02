@@ -67,6 +67,22 @@ F_SERIES = {"Ln": FSeries(XE_CORE, "4f", "6s", "5d", ((0, 5), (1, 4), (2, 2)), C
             "An": FSeries(RN_CORE, "5f", "7s", "6d", ((0, 6), (1, 5), (2, 3), (3, 1)), 30)}
 
 
+NOBLE_GAS_CORES = (0, 2, 10, 18, 36, 54, 86)
+
+
+def atomic_number(element: str) -> int:
+    if element in Z:
+        return Z[element]
+    from pyscf.data.elements import charge
+    return int(charge(element))
+
+
+def noble_core(z: int) -> int:
+    """Electrons of the largest noble-gas core not above Z (the partner core of a ``rest``
+    configuration: Li, C, O [He]; Na, Al [Ne]; Cu, Ga [Ar] with 3d in the valence rest)."""
+    return max(c for c in NOBLE_GAS_CORES if c <= z)
+
+
 def series_of(element: str) -> str:
     """"Ln" (La-Lu) or "An" (Ac-Lr)."""
     z = Z.get(element, 0)
@@ -84,8 +100,14 @@ def cv_frozen_orbitals(element: str) -> int:
 def partner_cv_frozen(partner: str) -> int:
     """Partner orbitals frozen in the core-valence point: the shells below the (n-1) shell its
     core-valence set correlates (first row 1s correlated: none; second row 2s2p: 1s; third row
-    3s3p3d, aug-cc-pwCVnZ: [Ne]; fourth row 4s4p4d, ANO-RCC: [Ar]3d10)."""
-    z = Z[partner]
+    3s3p3d: [Ne]; fourth row 4s4p4d, ANO-RCC: [Ar]3d10).  Without a core-valence set
+    (``partner_core_basis``: no aug-cc-pwCVnZ for Li, Be, Na, Mg, Ga-Br in PySCF or BSE) the
+    partner keeps its valence frozen core and only the metal's sub-valence shells are added
+    (2026-12-02: As, Se, Br had their 3s3p3d correlated in the valence aug-cc-pVTZ)."""
+    from ..heavy_elements import valence_core_orbitals
+    z = atomic_number(partner)
+    if not partner_core_basis(partner):
+        return valence_core_orbitals(z)
     if z <= 10:
         return 0
     if z <= 18:
@@ -105,7 +127,7 @@ def frozen_core_counts(element: str, partner: str, cv: bool = False) -> tuple[in
     from ..heavy_elements import valence_core_orbitals
     if cv:
         return cv_frozen_orbitals(element), partner_cv_frozen(partner)
-    return valence_core_orbitals(Z[element]), valence_core_orbitals(Z[partner])
+    return valence_core_orbitals(Z[element]), valence_core_orbitals(atomic_number(partner))
 
 
 CORE_LOCALIZATION = 0.95   # a frozen core orbital lies on one atom (Mulliken weight)
@@ -204,7 +226,11 @@ def molecular_closed_per_m(partner: str, core: int = XE_CORE) -> dict[int, int]:
 @dataclass(frozen=True)
 class LnXConfig:
     """Open-shell part of one determinant: f m values per spin, the sigma s (m = 0) and d m
-    values; ``series`` "Ln" (4f 6s 5d) or "An" (5f 7s 6d)."""
+    values; ``series`` "Ln" (4f 6s 5d) or "An" (5f 7s 6d).
+
+    ``rest`` ((m, n_alpha, n_beta), ...): instead of the ionic model, every electron beyond the
+    two noble-gas cores (``noble_core`` of the partner) and the f shell, by m block (the partner's
+    valence electrons included, no charge transfer assumed; s and d fields then empty)."""
     f_alpha: tuple[int, ...]
     f_beta: tuple[int, ...] = ()
     s_alpha: int = 0
@@ -212,6 +238,11 @@ class LnXConfig:
     d_alpha: tuple[int, ...] = ()
     d_beta: tuple[int, ...] = ()
     series: str = "Ln"
+    rest: tuple = ()
+
+    @property
+    def n_rest(self) -> int:
+        return sum(a + b for _, a, b in self.rest)
 
     @property
     def nf(self) -> int:
@@ -227,12 +258,13 @@ class LnXConfig:
 
     @property
     def m_l(self) -> int:
-        return sum(self.f_alpha) + sum(self.f_beta) + sum(self.d_alpha) + sum(self.d_beta)
+        return (sum(self.f_alpha) + sum(self.f_beta) + sum(self.d_alpha) + sum(self.d_beta)
+                + sum(m * (a + b) for m, a, b in self.rest))
 
     @property
     def spin(self) -> int:   # 2S
         return (len(self.f_alpha) - len(self.f_beta) + self.s_alpha - self.s_beta
-                + len(self.d_alpha) - len(self.d_beta))
+                + len(self.d_alpha) - len(self.d_beta) + sum(a - b for _, a, b in self.rest))
 
     def label(self) -> str:
         sh = F_SERIES[self.series]
@@ -240,7 +272,8 @@ class LnXConfig:
              + (f";b{','.join(map(str, self.f_beta))}" if self.f_beta else "") + "]")
         d = (f" {sh.d}{self.nd}[a{','.join(map(str, self.d_alpha))}"
              + (f";b{','.join(map(str, self.d_beta))}" if self.d_beta else "") + "]") if self.nd else ""
-        return f + (f" {sh.s}{self.ns}" if self.ns else "") + d + f" ML={self.m_l} 2S={self.spin}"
+        v = (" v[" + " ".join(f"{m}:{a}/{b}" for m, a, b in self.rest) + "]") if self.rest else ""
+        return f + (f" {sh.s}{self.ns}" if self.ns else "") + d + v + f" ML={self.m_l} 2S={self.spin}"
 
 
 def f_arrangements(nf: int) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -291,7 +324,28 @@ def screen_candidates(element: str, partner: str, charge: int, *, max_nd: int = 
     return out
 
 
-def molecular_occupation(cfg: LnXConfig, partner: str) -> dict[int, tuple[int, int]]:
+def core_per_m(element: str, partner: str) -> dict[int, int]:
+    """Doubly occupied core orbitals per m of a ``rest`` configuration: the metal's [Xe] / [Rn]
+    and the partner's largest noble-gas core."""
+    occ = dict(closed_per_m(F_SERIES[series_of(element)].core))
+    for m, n in closed_per_m(noble_core(atomic_number(partner))).items():
+        occ[m] = occ.get(m, 0) + n
+    return occ
+
+
+def molecular_occupation(cfg: LnXConfig, partner: str, element: str | None = None) -> dict[int, tuple[int, int]]:
+    if cfg.rest:
+        if element is None:
+            raise ValueError("a rest configuration needs the metal for its core")
+        occ = {k: [v, v] for k, v in core_per_m(element, partner).items()}
+        for m, a, b in cfg.rest:
+            occ.setdefault(m, [0, 0])
+            occ[m][0] += a
+            occ[m][1] += b
+        for spin, ms in ((0, cfg.f_alpha), (1, cfg.f_beta)):
+            for m in ms:
+                occ.setdefault(m, [0, 0])[spin] += 1
+        return {k: tuple(v) for k, v in occ.items()}
     occ = {k: [v, v] for k, v in molecular_closed_per_m(partner, F_SERIES[cfg.series].core).items()}
     for spin, ms in ((0, cfg.f_alpha), (1, cfg.f_beta), (0, cfg.d_alpha), (1, cfg.d_beta)):
         for m in ms:
@@ -306,23 +360,47 @@ def ion_charge(element: str, cfg: LnXConfig) -> int:
 
 
 def molecular_charge(element: str, partner: str, cfg: LnXConfig) -> int:
+    if cfg.rest:
+        zx = atomic_number(partner)
+        return ion_charge(element, cfg) + zx - noble_core(zx) - cfg.n_rest
     return ion_charge(element, cfg) - PARTNER_ACCEPTS[partner]
 
 
-def partner_basis(partner: str, x: str, cv: bool = False):
-    """aug-cc-pV{x}Z (core-valence: aug-cc-pwCV{x}Z where it exists, else the valence set);
-    beyond Kr the ANO-RCC-V{x}ZP shells for both (HEAVY_PARTNER_BASIS)."""
+def rest_electrons(element: str, partner: str, charge: int, nf: int) -> int:
+    """Electrons beyond both noble-gas cores and the f shell (``LnXConfig.rest``)."""
+    zx = atomic_number(partner)
+    return Z[element] - F_SERIES[series_of(element)].core - nf + zx - noble_core(zx) - charge
+
+
+def _pyscf_basis(name: str, element: str) -> bool:
     from pyscf import gto
-    if Z[partner] > 36:
+    try:
+        gto.basis.load(name, element)
+        return True
+    except Exception:  # noqa: BLE001 - not in PySCF's library
+        return False
+
+
+def partner_uses_ano(partner: str) -> bool:
+    """ANO-RCC-VnZP (HEAVY_PARTNER_BASIS) beyond Kr and wherever PySCF has no aug-cc-pVnZ (K, Ca)."""
+    return atomic_number(partner) > 36 or not _pyscf_basis("aug-cc-pvdz", partner)
+
+
+def partner_core_basis(partner: str) -> bool:
+    """The partner's core-valence point basis has core-correlating functions (ANO-RCC, or an
+    aug-cc-pwCVTZ in PySCF)."""
+    return partner_uses_ano(partner) or _pyscf_basis("aug-cc-pwcvtz", partner)
+
+
+def partner_basis(partner: str, x: str, cv: bool = False):
+    """aug-cc-pV{x}Z (core-valence: aug-cc-pwCV{x}Z where it exists, else the valence set, and
+    then ``partner_cv_frozen`` keeps the partner core frozen); ANO-RCC-V{x}ZP shells for both
+    where ``partner_uses_ano``."""
+    if partner_uses_ano(partner):
         from ..heavy_elements import resolve_named_basis
         return resolve_named_basis(HEAVY_PARTNER_BASIS.format(x=x.upper()), partner).shells
-    if cv:
-        name = f"aug-cc-pwcv{x.lower()}z"
-        try:
-            gto.basis.load(name, partner)
-            return name
-        except Exception:  # noqa: BLE001 - e.g. hydrogen has no core
-            pass
+    if cv and _pyscf_basis(f"aug-cc-pwcv{x.lower()}z", partner):
+        return f"aug-cc-pwcv{x.lower()}z"
     return f"aug-cc-pv{x.lower()}z"
 
 
@@ -395,7 +473,7 @@ def diatomic_scf(element: str, partner: str, cfg: LnXConfig, r: float, x: str = 
     dm_x = minao_density(mol, ints)
     o = ~on_ln
     start = (dm_ln[0] + dm_x[0] * np.outer(o, o), dm_ln[1] + dm_x[1] * np.outer(o, o))
-    res = axial_uhf(ints, molecular_occupation(cfg, partner), start, reference=ref, level_shift=level_shift,
+    res = axial_uhf(ints, molecular_occupation(cfg, partner, element), start, reference=ref, level_shift=level_shift,
                     follow="update", max_cycle=max_cycle, diis_space=diis_space, diis_start=diis_start,
                     freeze_reference=freeze_f, verbose=verbose)
     return mol, ints, res, ion
