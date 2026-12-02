@@ -77,7 +77,8 @@ ROUTE_B_ELEMENTS = ROUTE_B_LANTHANIDES + ROUTE_B_ACTINIDES
 # come from the aufbau scout (``axial.rest_scout``): per f count the non-f electrons are placed by
 # the aufbau principle over the m blocks, no charge transfer assumed.
 GENERAL_PARTNERS = ("Li", "Na", "K", "Rb", "Be", "Mg", "Ca", "Sr", "B", "Al", "Ga", "In", "C", "Si", "Ge", "Sn")
-SCOUT_F_BELOW = 3           # f counts N-3 .. N-1 (N: metal electrons beyond its noble-gas core)
+SCOUT_F_BELOW = 4           # f counts N-4 .. N-1 (N: metal electrons beyond its noble-gas core; UC 5f2 = N-4)
+SCREEN_KEEP_PER_SECTOR = 2  # aufbau partners: the lowest per rest sector of an f count go to CCSD(T)
 SCAN_HALF_WIDTH_ANGSTROM = 0.7   # aufbau partners: frozen-f scan R_cov +- this, 0.1 A steps
 
 R_SCREEN_ANGSTROM = 1.82          # LnO screen distance; the aTZ walk finds R_e from here
@@ -445,8 +446,18 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
     for _, items in sorted(by_f.items()):
         items.sort(key=lambda t: t[0])
         e_min = items[0][0]
+        per_sector: dict = {}
         for rank, (e, c, freeze) in enumerate(items):
-            if rank < SCREEN_KEEP_PER_F and (e - e_min) * H2EV <= SCREEN_SCF_WINDOW_EV:
+            # ionic model: the SCREEN_KEEP_PER_F lowest of the f count; aufbau partners: the
+            # SCREEN_KEEP_PER_SECTOR lowest of every rest sector (UHF favours high rest spin, TbC f8
+            # 1.6-3.9 eV per spin step), each within the SCF window of the f count
+            if c.rest:
+                key = (c.rest_signature(), )
+                per_sector[key] = per_sector.get(key, 0) + 1
+                keep = per_sector[key] <= SCREEN_KEEP_PER_SECTOR
+            else:
+                keep = rank < SCREEN_KEEP_PER_F
+            if keep and (e - e_min) * H2EV <= SCREEN_SCF_WINDOW_EV:
                 kept.append((c, freeze))
             else:
                 pruned.append({"label": c.label(), "scf_gap_in_f_count_ev": (e - e_min) * H2EV})

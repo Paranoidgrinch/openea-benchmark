@@ -305,7 +305,7 @@ def fake_point_aufbau(spec):
 
 def test_aufbau_partner_route_end_to_end_with_fake_points(tmp_path):
     assert rb.partner_model("Li") == "aufbau" and rb.partner_model("O") == "ionic" and rb.partner_model("Fe") is None
-    assert rb.route_b_pair("Li", "Tb") == ("Tb", "Li") and rb.scout_f_counts("Tb", "Li", 0) == [8, 9, 10]
+    assert rb.route_b_pair("Li", "Tb") == ("Tb", "Li") and rb.scout_f_counts("Tb", "Li", 0) == [7, 8, 9, 10]
     assert rb.covalent_distance("Tb", "Li") == pytest.approx(3.22, abs=0.011)
     rec = rb.run_route_b(element="Tb", partner="Li", output_dir=tmp_path / "rb", point_fn=fake_point_aufbau,
                          scout_fn=fake_scout)
@@ -313,7 +313,7 @@ def test_aufbau_partner_route_end_to_end_with_fake_points(tmp_path):
     assert rec["screen_distance"]["r_screen"] == pytest.approx(3.0, abs=0.021)
     sel = {role: c["selection"]["selected"]["label"] for role, c in rec["charges"].items()}
     assert sel["neutral"].startswith("4f9[") and " v[0:" in sel["neutral"] and sel["anion"].startswith("4f9[")
-    assert len(rec["scouts"]) == 6 and all(s["status"] == "COMPLETED" for s in rec["scouts"])
+    assert len(rec["scouts"]) == 8 and all(s["status"] == "COMPLETED" for s in rec["scouts"])
     assert 0.3 < rec["ea0_ev"] < 0.8
     cached = {p.name for p in (tmp_path / "rb" / "points").iterdir() if p.name.startswith("scout_")}
     assert f"scout_TbLi_q-1_f9_{rec['screen_distance']['r_screen']:.4f}.json" in cached
@@ -325,3 +325,31 @@ def test_partner_core_correlated_only_with_a_core_valence_basis():
     assert not d.partner_core_basis("Li") and d.partner_cv_frozen("Li") == d.frozen_core_counts("Tb", "Li")[1] == 1
     assert d.partner_uses_ano("K") and d.partner_cv_frozen("K") == 5      # no aug-cc-pVnZ: ANO-RCC (core functions)
     assert d.partner_basis("Br", "T", cv=True) == "aug-cc-pvtz" and d.partner_basis("Cl", "T", cv=True) == "aug-cc-pwcvtz"
+
+
+def test_rest_sector_signature_ignores_the_mirror():
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    a = LnXConfig((3,), rest=((-1, 1, 0), (0, 3, 1), (1, 2, 0)))
+    b = LnXConfig((-3,), rest=((-1, 2, 0), (0, 3, 1), (1, 1, 0)))
+    c = LnXConfig((3,), rest=((0, 3, 1), (1, 3, 0)))
+    assert a.rest_signature() == b.rest_signature() != c.rest_signature()
+
+
+def test_screen_keeps_every_rest_sector_within_the_scf_window(tmp_path):
+    """UHF favours high rest spin: per rest sector the two lowest go to CCSD(T), not only the four
+    lowest of the f count (which would all be high spin)."""
+    from openea_benchmark.axial import ln_diatomic as d
+    high, low = ((0, 3, 1), (1, 2, 0)), ((0, 2, 2), (1, 1, 1))
+    cfgs = [d.LnXConfig(fa, fb, rest=r) for r in (high, low) for fa, fb in d.f_arrangements(8)[:4]]
+    cc_labels = []
+
+    def fn(spec):
+        cfg = rb._config(spec)
+        e = -100.0 + (0.0 if cfg.rest == high else 1.0 / 27.211386245988) + 0.001 * (3 - cfg.m_l)
+        if spec.methods:
+            cc_labels.append(cfg.label())
+        return {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "status": "COMPLETED", "e_scf": e,
+                "scf_converged": True, "correlation": {"ccsd(t)": -0.5}, "f_purity": {"a3": 1.0}, "scf_model": "free"}
+    out = rb.screen_charge("Tb", 0, tmp_path, fn, partner="C", r_screen=2.0, cfgs=cfgs)
+    assert out["status"] == "SCREENED" and len(cc_labels) == 4
+    assert sum(" v[0:3/1" in lab for lab in cc_labels) == 2 and sum(" v[0:2/2" in lab for lab in cc_labels) == 2

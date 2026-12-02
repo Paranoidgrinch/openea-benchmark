@@ -245,6 +245,13 @@ class LnXConfig:
     def n_rest(self) -> int:
         return sum(a + b for _, a, b in self.rest)
 
+    def rest_signature(self) -> tuple:
+        """The rest sector up to the mirror m -> -m: per |m| the (alpha, beta) counts of the
+        blocks +m and -m as an unordered pair."""
+        occ = {m: (a, b) for m, a, b in self.rest}
+        return tuple((k, tuple(sorted({occ.get(k, (0, 0)), occ.get(-k, (0, 0))} if k else {occ.get(0, (0, 0))})))
+                     for k in sorted({abs(m) for m in occ}))
+
     @property
     def nf(self) -> int:
         return len(self.f_alpha) + len(self.f_beta)
