@@ -130,7 +130,8 @@ def frozen_core_counts(element: str, partner: str, cv: bool = False) -> tuple[in
     return valence_core_orbitals(Z[element]), valence_core_orbitals(atomic_number(partner))
 
 
-CORE_LOCALIZATION = 0.95   # a frozen core orbital lies on one atom (Mulliken weight)
+CORE_LOCALIZATION = 0.95
+RESCUE_LEVEL_SHIFT_FROZEN_F = 0.5     # rest (aufbau) configurations, frozen-f SCF   # a frozen core orbital lies on one atom (Mulliken weight)
 
 
 def select_frozen(w_metal, energies, nocc: int, n_metal: int, n_partner: int) -> list[int]:
@@ -473,9 +474,15 @@ def diatomic_scf(element: str, partner: str, cfg: LnXConfig, r: float, x: str = 
     dm_x = minao_density(mol, ints)
     o = ~on_ln
     start = (dm_ln[0] + dm_x[0] * np.outer(o, o), dm_ln[1] + dm_x[1] * np.outer(o, o))
+    conv_tol_grad = 1e-7
+    if cfg.rest and freeze_f:
+        # aufbau partners, frozen-f retry (TbC f8 at R_cov, 2026-12-02): shift 0.1 oscillates at
+        # grad 5e-3; shift 0.5 reaches an energy stationary to 1e-14 Eh with the commutator stuck
+        # at 4e-7, so the gradient criterion is PySCF's default 1e-5 here
+        level_shift, conv_tol_grad = max(level_shift, RESCUE_LEVEL_SHIFT_FROZEN_F), 1e-5
     res = axial_uhf(ints, molecular_occupation(cfg, partner, element), start, reference=ref, level_shift=level_shift,
                     follow="update", max_cycle=max_cycle, diis_space=diis_space, diis_start=diis_start,
-                    freeze_reference=freeze_f, verbose=verbose)
+                    freeze_reference=freeze_f, conv_tol_grad=conv_tol_grad, verbose=verbose)
     return mol, ints, res, ion
 
 

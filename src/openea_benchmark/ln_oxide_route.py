@@ -7,8 +7,15 @@ I; O, S, Se, Te; N, P, As, Sb; partners beyond Kr in ANO-RCC-VnZP).  Real-orbita
 (L_z-adapted) determinants represent the maximum-M_L component of every f^n term as one
 determinant (``axial``).  La, Lu, Ac and Th (no open f in the ground configurations of their
 ions) stay on the standard route.  Actinides (2026-12-02) use the same steps with the [Rn]
-core and 5f / 7s / 6d (``axial.ln_diatomic.F_SERIES``).  Other pairs with an open f shell
-(two open shells, electropositive or covalent partners) fail closed (ROUTE_B_NOT_AVAILABLE).
+core and 5f / 7s / 6d (``axial.ln_diatomic.F_SERIES``).  Electropositive and covalent partners
+(GENERAL_PARTNERS: Li Na K Rb Be Mg Ca Sr B Al Ga In C Si Ge Sn, 2026-12-02) have no ionic
+picture: their configurations come from the aufbau scout (``axial.rest_scout``), which keeps the
+f shell one Hund determinant and places every other electron beyond both noble-gas cores by
+the aufbau principle over the m blocks; it runs at the covalent distance for a reference, then
+after the frozen-f scan at the screen distance for f counts N-3 .. N-1 of both charges, and its
+sectors times every f arrangement replace ``screen_candidates``.  Other pairs with an open f shell
+(two open shells: f-element or transition-metal partners; partners beyond Xe) fail closed
+(ROUTE_B_NOT_AVAILABLE).
 Below, Ln stands for either series (4f 6s 5d of a lanthanide = 5f 7s 6d of an actinide).
 The steps below were developed on the monoxides (screen distance
 R_SCREEN_ANGSTROM); for other partners the screen distance comes from a frozen-f SCF scan

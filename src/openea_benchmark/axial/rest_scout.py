@@ -30,11 +30,19 @@ from .ln_diatomic import (F_SERIES, LnXConfig, _outer, ion_orbitals, molecular_c
 FILL_ORDER = (0, 0, 1, -1, 0, 1, -1, 2, -2, 0, 1, -1, 2, -2, 0, 3, -3)
 AUFBAU_TOL_HARTREE = 1e-3
 MAX_OUTER = 10
-# An occupation that does not converge with the standard level shift (0.1 Eh) is retried with
-# RESCUE_LEVEL_SHIFT (TbC f8 rest 4/3 at R_cov, 2026-12-02); if that fails too, its frontier
-# orbitals still propose the next occupation (a non-aufbau occupation often oscillates).
+# An occupation that does not converge with free f orbitals and the standard level shift (0.1 Eh)
+# is retried with the f orbitals of the ion frozen, level shift RESCUE_LEVEL_SHIFT and PySCF's
+# gradient criterion (TbC f8 rest 4/3 at R_cov, 2026-12-02: free f oscillates at grad 5e-3 with
+# shifts 0.1 and 0.5 and creeps with 1.0; frozen f with 0.5 is stationary to 1e-14 Eh, commutator
+# 4e-7).  If that fails too, its frontier orbitals still propose the next occupation.
 RESCUE_LEVEL_SHIFT = 0.5
-RESCUE_MAX_CYCLE = 400
+RESCUE_MAX_CYCLE = 300
+RESCUE_CONV_TOL_GRAD = 1e-5
+# Rest spin ladder: 0/1, 2/3, ... unpaired rest electrons, climbing while the newest sector lies
+# within SPIN_LADDER_STOP_EV of the lowest so far (TbC f8: 3 unpaired 2.3 eV below 1; TbO f8:
+# 3 unpaired 3.1 eV above 1, stop).
+SPIN_LADDER_STOP_EV = 1.0
+HARTREE_EV = 27.211386245988
 
 
 def initial_rest(n_alpha: int, n_beta: int) -> tuple:
@@ -130,7 +138,7 @@ def frontier(st: ScoutSetup, res, cfg: LnXConfig) -> list[dict]:
 
 
 def aufbau_sector(st: ScoutSetup, n_rest_alpha: int, n_rest_beta: int, *, max_outer: int = MAX_OUTER,
-                  max_cycle: int = 300, verbose: bool = False) -> dict:
+                  max_cycle: int = 150, verbose: bool = False) -> dict:
     """Steps 1-4 for one rest spin: the visited occupations and the aufbau determinant."""
     from .scf import axial_uhf
     rest = initial_rest(n_rest_alpha, n_rest_beta)
@@ -140,16 +148,17 @@ def aufbau_sector(st: ScoutSetup, n_rest_alpha: int, n_rest_beta: int, *, max_ou
         occ = molecular_occupation(cfg, st.partner, st.element)
         res = axial_uhf(st.ints, occ, dm, reference=st.reference, level_shift=0.1, follow="update",
                         max_cycle=max_cycle, diis_space=12, diis_start=2)
-        shift = 0.1
+        model = "free"
         if not res.converged:
-            shift = RESCUE_LEVEL_SHIFT
-            res = axial_uhf(st.ints, occ, dm, reference=st.reference, level_shift=shift, follow="update",
-                            max_cycle=RESCUE_MAX_CYCLE, diis_space=12, diis_start=2)
+            model = "frozen_f"
+            res = axial_uhf(st.ints, occ, st.start, reference=st.reference, level_shift=RESCUE_LEVEL_SHIFT,
+                            follow="update", max_cycle=RESCUE_MAX_CYCLE, diis_space=12, diis_start=2,
+                            freeze_reference=True, conv_tol_grad=RESCUE_CONV_TOL_GRAD)
         row = {"rest": [list(t) for t in rest], "label": cfg.label(), "e_scf": res.e_tot,
-               "converged": bool(res.converged), "s2": res.s2, "level_shift": shift}
+               "converged": bool(res.converged), "s2": res.s2, "scf_model": model}
         visited.append(row)
         if verbose:
-            print(f"  {cfg.label()}  E = {res.e_tot:.6f}  conv {res.converged}  shift {shift}", flush=True)
+            print(f"  {cfg.label()}  E = {res.e_tot:.6f}  conv {res.converged}  {model}", flush=True)
         moves = []
         for spin, fr in enumerate(frontier(st, res, cfg)):
             row[f"frontier_{'ab'[spin]}"] = fr
@@ -171,13 +180,11 @@ def aufbau_sector(st: ScoutSetup, n_rest_alpha: int, n_rest_beta: int, *, max_ou
             "n_rest": [n_rest_alpha, n_rest_beta]}
 
 
-def rest_spins(n_rest: int, max_unpaired: int = 4) -> list[tuple[int, int]]:
-    """(n_alpha, n_beta) of the rest with 0/1 ... max_unpaired unpaired electrons, the unpaired
-    ones parallel to the f majority spin (alpha), as in the ionic model."""
-    out = []
-    for unpaired in range(n_rest % 2, min(n_rest, max_unpaired) + 1, 2):
-        out.append(((n_rest + unpaired) // 2, (n_rest - unpaired) // 2))
-    return out
+def rest_spins(n_rest: int, max_unpaired: int | None = None) -> list[tuple[int, int]]:
+    """(n_alpha, n_beta) of the rest with 0/1 ... max_unpaired (default all) unpaired electrons,
+    the unpaired ones parallel to the f majority spin (alpha), as in the ionic model."""
+    top = n_rest if max_unpaired is None else min(n_rest, max_unpaired)
+    return [((n_rest + u) // 2, (n_rest - u) // 2) for u in range(n_rest % 2, top + 1, 2)]
 
 
 def scout_f_count(element: str, partner: str, charge: int, nf: int, r: float, x: str = "D",
@@ -187,11 +194,18 @@ def scout_f_count(element: str, partner: str, charge: int, nf: int, r: float, x:
     f_alpha, f_beta = f_arrangements(nf)[0]
     st = setup(element, partner, f_alpha, f_beta, r, x)
     n_rest = rest_electrons(element, partner, charge, nf)
-    sectors = []
+    sectors, lowest = [], None
     for na, nb in rest_spins(n_rest):
         if verbose:
             print(f"{element}{partner} q={charge} f{nf} rest {na}/{nb}", flush=True)
-        sectors.append(aufbau_sector(st, na, nb, verbose=verbose))
+        sec = aufbau_sector(st, na, nb, verbose=verbose)
+        sectors.append(sec)
+        e = (sec.get("selected") or {}).get("e_scf")
+        if e is None:
+            continue
+        if lowest is not None and (e - lowest) * HARTREE_EV > SPIN_LADDER_STOP_EV:
+            break
+        lowest = e if lowest is None else min(lowest, e)
     return {"element": element, "partner": partner, "charge": charge, "nf": nf, "r": r, "basis": x,
             "f_alpha": list(f_alpha), "f_beta": list(f_beta), "n_rest": n_rest, "sectors": sectors,
             "core": F_SERIES[st.series].core}

@@ -262,7 +262,7 @@ def test_rest_scout_occupation_steps():
     from openea_benchmark.axial import rest_scout as rs
     assert rs.initial_rest(5, 4) == ((-1, 1, 1), (0, 3, 2), (1, 1, 1))
     assert rs.move_electron(((0, 3, 2), (1, 1, 1), (-1, 1, 1)), 0, 0, 2) == ((-1, 1, 1), (0, 2, 2), (1, 1, 1), (2, 1, 0))
-    assert rs.rest_spins(9) == [(5, 4), (6, 3)] and rs.rest_spins(2) == [(1, 1), (2, 0)]
+    assert rs.rest_spins(9, 4) == [(5, 4), (6, 3)] and rs.rest_spins(2) == [(1, 1), (2, 0)] and rs.rest_spins(5)[-1] == (5, 0)
 
 
 def fake_scout(element, partner, charge, nf, r):
