@@ -650,7 +650,10 @@ def embedded_start(element: str, partner: str, cfg: LnXConfig, r: float, x: str 
         l = "spdf".index(cfg.p_shell[-1])
         p_index = {sp: set(_outer(patom, pion, sp, l, len((cfg.p_alpha, cfg.p_beta)[sp]))) for sp in (0, 1)}
         dm_x, ref_x = embed_atomic_orbitals(mol, ints, 1, patom, pion, lambda sp, j, m, w: j in p_index[sp])
-        ref = _merge_references(ints, [ref, ref_x], orthonormal=freeze_f)
+        # always orthonormal: a scout starts free and falls back to the frozen-f rescue with this
+        # same reference (DyTb, coverage sweep 2026-12-03: Dy 4f and Tb 4f in one m block, "frozen
+        # orbitals of block -3 not orthonormal"); MOM following is unchanged by the Loewdin step
+        ref = _merge_references(ints, [ref, ref_x], orthonormal=True)
         start = (dm_ln[0] + dm_x[0], dm_ln[1] + dm_x[1])
     else:
         dm_x = minao_density(mol, ints)

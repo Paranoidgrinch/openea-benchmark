@@ -652,3 +652,19 @@ def test_workflow_route_b_stop_options_for_coverage_sweeps(tmp_path, monkeypatch
     assert seen[-1] == ("Tb", "W", "so", 1, 1)
     verdict = json.loads((tmp_path / "TbW" / "final_verdict.json").read_text())
     assert verdict["outcome"] == "STOPPED_AFTER_SO" and verdict["stop_after"] == "so"
+
+
+def test_merged_reference_of_two_open_shells_is_orthonormal_per_block():
+    """Metal f and partner f (or d) orbitals of one m block overlap at the bond length; the merged
+    MOM reference is Loewdin-orthonormalized, as the frozen-f rescue requires (DyTb sweep failure)."""
+    import types
+
+    import numpy as np
+    from openea_benchmark.axial.ln_diatomic import _merge_references
+    s = np.array([[1.0, 0.3, 0.0], [0.3, 1.0, 0.1], [0.0, 0.1, 1.0]])
+    ints = types.SimpleNamespace(ovlp=s, m=np.array([-3, -3, -3]))
+    a = np.array([[1.0], [0.0], [0.0]])
+    b = np.array([[0.0], [1.0], [0.0]]) / 1.0
+    ref = _merge_references(ints, [{-3: (a, None)}, {-3: (b, None)}], orthonormal=True)
+    c = ref[-3][0]
+    assert c.shape == (3, 2) and np.allclose(c.T @ s @ c, np.eye(2), atol=1e-10) and ref[-3][1].shape == (3, 0)
