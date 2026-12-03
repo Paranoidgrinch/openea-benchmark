@@ -354,6 +354,16 @@ def build_parser() -> argparse.ArgumentParser:
              "aug-cc-pvdz (where it fits, else cc-pvdz); required when the post-CC layer runs",
     )
     parser.add_argument(
+        "--route-b-stop-after", choices=("screen", "so"), default=None,
+        help="Route B (open-f pairs) stops after the configuration screen or after the SO ranking of its "
+             "candidates, before the aTZ walk (coverage sweeps); --no-electronic-ea implies 'screen'",
+    )
+    parser.add_argument(
+        "--route-b-screen-keep", type=int, default=None,
+        help="Route B: configurations per f count and per rest sector that go from the SCF pre-screen to "
+             "CCSD(T) (default 4 / 2; coverage sweeps: 1)",
+    )
+    parser.add_argument(
         "--no-open-pec-extension", action="store_true",
         help="Skip the D09 EXTEND_OPEN_PEC continuation scans and DFT fragment asymptotes",
     )
@@ -406,12 +416,24 @@ def _run_symmetry_auto(args) -> int:
                                          else args.mem_reserve_mb))
     system_dir = args.output / f"{atom_a}{atom_b}"
     pair = route_b_pair(atom_a, atom_b)
-    if pair is not None and not args.auto_dry_run and not args.no_electronic_ea:
-        # Route B: lanthanide or actinide with an open f shell and an electronegative main-group partner,
-        # axial determinants (ln_oxide_route, axial.ln_diatomic).
+    if pair is not None and not args.auto_dry_run:
+        # Route B: lanthanide or actinide with an open f shell and any partner up to Lr, axial
+        # determinants (ln_oxide_route, axial.ln_diatomic).  --no-electronic-ea stops it after the
+        # configuration screen (before 2026-12-03 such pairs fell through to the standard route).
+        from . import ln_oxide_route as route_b
         from .ln_oxide_route import final_verdict as route_b_verdict, run_route_b
-        print(f"[SYMMETRY AUTO] route B (axial determinants) for {atom_a}{atom_b}", flush=True)
-        route = run_route_b(element=pair[0], partner=pair[1], output_dir=system_dir / "route_b")
+        stop = args.route_b_stop_after or ("screen" if args.no_electronic_ea else None)
+        if args.route_b_screen_keep is not None:
+            route_b.SCREEN_KEEP_PER_F = route_b.SCREEN_KEEP_PER_SECTOR = max(1, args.route_b_screen_keep)
+        print(f"[SYMMETRY AUTO] route B (axial determinants) for {atom_a}{atom_b}"
+              + (f", stop after {stop}" if stop else ""), flush=True)
+        route = run_route_b(element=pair[0], partner=pair[1], output_dir=system_dir / "route_b", stop_after=stop)
+        if stop:
+            summary = {"system": f"{atom_a}{atom_b}", "route": "B_AXIAL_LN_DIATOMIC", "outcome": route["status"],
+                       "reason": route.get("reason"), "stop_after": stop}
+            _write_json(system_dir / "final_verdict.json", summary)
+            print("[SYMMETRY AUTO] " + json.dumps(summary, default=str), flush=True)
+            return 0
         verdict = route_b_verdict(route)
         _write_json(system_dir / "final_verdict.json", {"system": f"{atom_a}{atom_b}", "route": "B_AXIAL_LN_DIATOMIC",
                                                         "outcome": verdict["outcome"], "final_verdict": verdict})

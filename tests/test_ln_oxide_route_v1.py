@@ -125,7 +125,7 @@ def test_workflow_runs_route_b_for_a_lanthanide_monoxide(tmp_path, monkeypatch):
     from openea_benchmark import workflow
     seen = {}
 
-    def fake_run(*, element, output_dir, partner="O"):
+    def fake_run(*, element, output_dir, partner="O", stop_after=None):
         seen["element"] = element
         seen["partner"] = partner
         return {"status": "CLEARED", "ea0_ev": 1.2, "ea0_lower_ev": 1.1, "ea0_upper_ev": 1.3,
@@ -584,3 +584,71 @@ def test_correlated_screen_scan_descends_from_a_misplaced_scf_minimum(tmp_path):
     scan = rb.bound_screen_distance("Tb", "Zn", tmp_path, fn, ref=ref, grid=grid)
     assert scan["scf_scan"]["status"] == "SCANNED" and scan["scf_scan"]["r_screen"] == pytest.approx(3.90, abs=0.021)
     assert scan["status"] == "SCANNED" and scan["r_screen"] == pytest.approx(3.30, abs=0.021) and scan["weak"]
+
+
+def test_point_exception_is_recorded_not_cached_and_not_raised(tmp_path, monkeypatch):
+    """An exception inside a point (PySCF error, GCCSD MemoryError) becomes a POINT_ERROR record
+    that is not cached (a rerun retries it); it never reaches the point pool, which would re-raise
+    it and end the whole run without a verdict."""
+    def boom(spec):
+        raise MemoryError("GCCSD integrals need 999 GB")
+    monkeypatch.setattr(rb, "_compute_point", boom)
+    spec = rb.PointSpec("Tb", {"f_alpha": [3]}, 2.0, "D")
+    rec = rb.cached_point(spec, tmp_path, rb.compute_point)
+    assert rec["status"].startswith("POINT_ERROR: MemoryError") and "traceback" in rec
+    assert not any(tmp_path.iterdir())
+
+
+def test_route_b_fails_closed_when_a_charge_chain_or_the_walk_fails(tmp_path):
+    def walk_fails(spec):
+        if spec.basis == "T" and not spec.cv:
+            return {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "status": "CC_NOT_CONVERGED",
+                    "e_scf": -100.0, "correlation": {}, "f_purity": {}, "scf_model": "free"}
+        return fake_point(spec)
+    rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "w", point_fn=walk_fails)
+    assert rec["status"] == "UNRESOLVED" and "WALK_FAILED" in rec["reason"]
+
+    def anion_crashes(spec):
+        cfg = LnConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()})
+        if cfg.nf + cfg.ns + cfg.nd == 65 - 54 - 1 and spec.methods:
+            raise KeyError("boom")
+        return fake_point(spec)
+    rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "c", point_fn=anion_crashes)
+    assert rec["status"] == "UNRESOLVED" and "anion error: KeyError" in rec["reason"]
+    assert rec["charges"]["neutral"]["status"] == "COMPLETED"
+
+
+def test_route_b_stops_after_the_so_ranking_for_sweeps(tmp_path):
+    seen = []
+
+    def fn(spec):
+        seen.append(spec.basis)
+        return fake_point(spec)
+    rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "s", point_fn=fn, stop_after="so")
+    assert rec["status"] == "STOPPED_AFTER_SO" and "T" not in seen and "Q" not in seen
+    assert all(c["selection"]["status"] == "SO_RANKED" and c["selection"]["ranked"] for c in rec["charges"].values())
+    rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "s", point_fn=fn, stop_after="screen")
+    assert rec["status"] == "STOPPED_AFTER_SCREEN" and "selection" not in rec["charges"]["neutral"]
+    with pytest.raises(ValueError):
+        rb.run_route_b(element="Tb", output_dir=tmp_path / "x", point_fn=fn, stop_after="walk")
+
+
+def test_workflow_route_b_stop_options_for_coverage_sweeps(tmp_path, monkeypatch):
+    """--no-electronic-ea stops an open-f pair after the screen (it used to fall through to the
+    standard route); --route-b-stop-after so and --route-b-screen-keep 1 for sweeps."""
+    from openea_benchmark import workflow
+    seen = []
+
+    def fake_run(*, element, output_dir, partner="O", stop_after=None):
+        seen.append((element, partner, stop_after, rb.SCREEN_KEEP_PER_F, rb.SCREEN_KEEP_PER_SECTOR))
+        return {"status": f"STOPPED_AFTER_{stop_after.upper()}"}
+    monkeypatch.setattr(rb, "run_route_b", fake_run)
+    monkeypatch.setattr(rb, "SCREEN_KEEP_PER_F", rb.SCREEN_KEEP_PER_F)
+    monkeypatch.setattr(rb, "SCREEN_KEEP_PER_SECTOR", rb.SCREEN_KEEP_PER_SECTOR)
+    assert workflow.main(["--atoms", "Xe", "Tb", "--output", str(tmp_path), "--no-electronic-ea"]) == 0
+    assert seen[-1] == ("Tb", "Xe", "screen", 4, 2)
+    assert workflow.main(["--atoms", "Tb", "W", "--output", str(tmp_path), "--no-electronic-ea",
+                          "--route-b-stop-after", "so", "--route-b-screen-keep", "1"]) == 0
+    assert seen[-1] == ("Tb", "W", "so", 1, 1)
+    verdict = json.loads((tmp_path / "TbW" / "final_verdict.json").read_text())
+    assert verdict["outcome"] == "STOPPED_AFTER_SO" and verdict["stop_after"] == "so"

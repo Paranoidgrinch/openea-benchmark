@@ -261,8 +261,21 @@ def _config(spec: PointSpec):
 
 def compute_point(spec: PointSpec) -> dict:
     """One axial point (SCF + CC, or the SO increment) as a JSON record; failures recorded."""
-    from .axial.ln_diatomic import diatomic_point, diatomic_soc_increment
     t0 = time.time()
+    try:
+        rec = _compute_point(spec)
+    except Exception as exc:  # noqa: BLE001 - recorded (not cached), never raised into the point pool
+        import traceback
+        rec = {"status": f"{POINT_ERROR}: {type(exc).__name__}: {exc}"[:400],
+               "traceback": traceback.format_exc()[-2000:]}
+    return {"spec": {**asdict(spec), "methods": list(spec.methods)}, "seconds": time.time() - t0, **rec}
+
+
+POINT_ERROR = "POINT_ERROR"   # an exception inside a point (2026-12-03): the route fails closed, a rerun retries
+
+
+def _compute_point(spec: PointSpec) -> dict:
+    from .axial.ln_diatomic import diatomic_point, diatomic_soc_increment
     cfg = _config(spec)
     if spec.so:
         so = diatomic_soc_increment(spec.element, spec.partner, cfg, spec.r, spec.basis, freeze_f=spec.freeze_f,
@@ -279,7 +292,7 @@ def compute_point(spec: PointSpec) -> dict:
                "e_scf": p.e_scf, "scf_converged": p.converged, "correlation": p.correlation,
                "cc_status": p.cc_status, "cc_diagnostics": p.cc_diagnostics, "s2": p.s2,
                "f_purity": p.f_purity, "scf_model": p.scf_model}
-    return {"spec": {**asdict(spec), "methods": list(spec.methods)}, "seconds": time.time() - t0, **rec}
+    return rec
 
 
 def cached_point(spec: PointSpec, cache: Path, fn: Callable[[PointSpec], dict] = compute_point) -> dict:
@@ -292,6 +305,8 @@ def cached_point(spec: PointSpec, cache: Path, fn: Callable[[PointSpec], dict] =
                      estimate_mb=round(spec.reserve_mb())) as timing:
         rec = fn(spec)
         timing["status"] = rec.get("status")
+    if str(rec.get("status", "")).startswith(POINT_ERROR):
+        return rec
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(rec, default=float))
     return rec
@@ -681,8 +696,9 @@ def state_energies(element: str, row: Mapping[str, Any], r_e: float, cache: Path
 
 
 def select_charge(element: str, charge: int, screen: Mapping[str, Any], cache: Path, fn, masses,
-                  partner: str = "O") -> dict:
-    """Steps 3-4: lowest Omega among the candidates, aTZ minimum, competitor recheck."""
+                  partner: str = "O", so_only: bool = False) -> dict:
+    """Steps 3-4: lowest Omega among the candidates, aTZ minimum, competitor recheck
+    (``so_only``: stop after the SO ranking, status SO_RANKED)."""
     cands = list(screen["candidates"])
     r_screen = screen.get("r_screen", R_SCREEN_ANGSTROM)
     sos = _run_points([so_spec(element, row, r_screen, partner) for row in cands], cache, fn)
@@ -694,9 +710,14 @@ def select_charge(element: str, charge: int, screen: Mapping[str, Any], cache: P
                        "e_screen_so": row["e_ccsd_t"] + float(so["delta_so_hartree"])})
     ranked.sort(key=lambda row: row["e_screen_so"])
     selected, history = ranked[0], []
+    if so_only:
+        return {"status": "SO_RANKED", "ranked": ranked}
     for _ in range(2):
-        mn = walk_minimum(element, selected, cache, fn, masses, partner, r_screen,
-                          screen.get("walk_step", WALK_STEP_ANGSTROM))
+        try:
+            mn = walk_minimum(element, selected, cache, fn, masses, partner, r_screen,
+                              screen.get("walk_step", WALK_STEP_ANGSTROM))
+        except RuntimeError as exc:    # an aTZ point failed or no minimum within reach: fail closed
+            return {"status": "WALK_FAILED", "config": selected["label"], "reason": str(exc)}
         history.append({"label": selected["label"], **mn})
         e_sel = mn["e_min"] + selected["delta_so_screen"]
         rivals = [row for row in ranked if row is not selected
@@ -757,8 +778,13 @@ def assemble(neutral: Mapping[str, Any], anion: Mapping[str, Any], sel_n: Mappin
 
 
 def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec], dict] = compute_point,
-                partner: str = "O", scout_fn=None) -> dict:
-    """The whole route for one Ln-X pair; writes route_b.json and returns the record."""
+                partner: str = "O", scout_fn=None, stop_after: str | None = None) -> dict:
+    """The whole route for one Ln-X pair; writes route_b.json and returns the record.
+    ``stop_after`` "screen" / "so" (coverage sweeps): both charges stop after the configuration
+    screen / after the SO ranking of its candidates, before the aTZ walk (status
+    STOPPED_AFTER_SCREEN / _SO, or UNRESOLVED with the reason)."""
+    if stop_after not in (None, "screen", "so"):
+        raise ValueError(f"stop_after {stop_after!r}: None, 'screen' or 'so'")
     from pyscf.data.elements import COMMON_ISOTOPE_MASSES, charge as z_of
     output_dir = Path(output_dir)
     cache = output_dir / "points"
@@ -818,8 +844,15 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         if out["screen"]["status"] != "SCREENED":
             return {**out, "status": "UNRESOLVED",
                     "reason": f"screen: {out['screen'].get('blocking') or out['screen']['status']}"}
+        if stop_after == "screen":
+            return {**out, "status": "STOPPED"}
         print(f"[ROUTE B] {element}{partner} {role}: lowest Omega, aTZ minimum", flush=True)
-        out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses, partner)
+        out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses, partner,
+                                         so_only=stop_after == "so")
+        if stop_after == "so":
+            ok = out["selection"]["status"] == "SO_RANKED"
+            return {**out, "status": "STOPPED" if ok else "UNRESOLVED",
+                    **({} if ok else {"reason": f"selection: {out['selection']['status']}"})}
         if out["selection"]["status"] != "SELECTED":
             return {**out, "status": "UNRESOLVED", "reason": f"selection: {out['selection']['status']}"}
         sel = out["selection"]
@@ -833,8 +866,19 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {role: pool.submit(chain, role, q) for role, q in (("neutral", 0), ("anion", -1))}
-        chains = {role: f.result() for role, f in futures.items()}
+        chains = {}
+        for role, f in futures.items():
+            try:
+                chains[role] = f.result()
+            except Exception as exc:  # noqa: BLE001 - a crash in one charge's chain: fail closed, recorded
+                import traceback
+                chains[role] = {"status": "UNRESOLVED", "reason": f"error: {type(exc).__name__}: {exc}"[:400],
+                                "traceback": traceback.format_exc()[-2000:]}
     record["charges"] = chains
+    if stop_after:
+        failed = {role: c.get("reason") for role, c in chains.items() if c["status"] != "STOPPED"}
+        return done(status=f"STOPPED_AFTER_{stop_after.upper()}" if not failed else "UNRESOLVED",
+                    **({"reason": "; ".join(f"{role} {r}" for role, r in failed.items())} if failed else {}))
     open_ = {role: c["reason"] for role, c in chains.items() if c["status"] != "COMPLETED"}
     if open_:
         return done(status="UNRESOLVED", reason="; ".join(f"{role} {r}" for role, r in open_.items()))
