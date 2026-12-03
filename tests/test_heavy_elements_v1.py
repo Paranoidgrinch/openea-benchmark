@@ -208,3 +208,28 @@ def test_mr_active_space_of_x2c_route_elements_keeps_every_electron():
     cs = pyscf_valence_space(("Cs", "O"), 0, "def2-tzvppd")  # def2 ECP46 is not used on the X2C route
     assert cs is not None and cs["active_electrons"] == 7
     assert pyscf_valence_space(("Pb", "O"), 0, "def2-tzvppd")["active_electrons"] == 10  # PP route keeps its ECP
+
+
+def test_pp_element_in_an_sfx2c_molecule_is_all_electron_ano_rcc(monkeypatch):
+    """CsAu, KI, BaI, LaI mix an X2C-route element (no PP set) with a PP-route element (no X2C set);
+    PySCF's sfX2C refuses ECPs (NotImplementedError, coverage sweep 2026-12-03).  In an sfX2C
+    molecule the PP element is all-electron with ANO-RCC-VnZP; alone it keeps its PP."""
+    from pyscf import gto, scf
+
+    from openea_benchmark.heavy_elements import (
+        MODEL_HAMILTONIAN_ENV, ROUTE_PSEUDOPOTENTIAL, ROUTE_X2C, base_route, basis_name_for, element_route,
+        mole_basis_kwargs, requires_x2c, set_model_hamiltonian)
+    monkeypatch.setenv(MODEL_HAMILTONIAN_ENV, "SFX2C1E")          # stale value of an earlier molecule
+    assert not requires_x2c(("Pt", "O")) and set_model_hamiltonian(("Pt", "O")) == "NONE"
+    assert element_route("Au")["route"] == ROUTE_PSEUDOPOTENTIAL and basis_name_for("Au", "aug-cc-pVTZ") == "aug-cc-pVTZ-PP"
+    assert set_model_hamiltonian(("Cs", "Au")) == "SFX2C1E"
+    assert element_route("Au")["route"] == ROUTE_X2C and base_route("Au")["route"] == ROUTE_PSEUDOPOTENTIAL
+    assert [basis_name_for("Au", f) for f in ("aug-cc-pVTZ", "d-aug-cc-pVQZ", "def2-TZVPPD", "aug-cc-pwCVDZ")] == \
+        ["ANO-RCC-VTZP", "d-ANO-RCC-VQZP", "ANO-RCC-VTZP", "ANO-RCC-VDZP"]
+    assert basis_name_for("Cs", "aug-cc-pVTZ").endswith("cc-pVTZ-X2C") and basis_name_for("O", "aug-cc-pVTZ") == "aug-cc-pVTZ"
+    kw = mole_basis_kwargs(("Cs", "Au"), "aug-cc-pVDZ")
+    assert kw["ecp"] == {}
+    mol = gto.M(atom="Cs 0 0 0; Au 0 0 3.2", spin=0, verbose=0, **kw)
+    assert mol.nelectron == 55 + 79
+    h = scf.RHF(mol).sfx2c1e().get_hcore()          # raised NotImplementedError with the Au ECP
+    assert h.shape == (mol.nao_nr(), mol.nao_nr())

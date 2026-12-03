@@ -230,9 +230,23 @@ def frozen_orbitals(element: str, ecp_electrons: int) -> int | None:
     return n - ecp_electrons // 2
 
 
-@lru_cache(maxsize=None)
 def element_route(element: str) -> dict:
-    """{"route", "reason", "ecp_electrons"} for one element (rules in the module docstring)."""
+    """{"route", "reason", "ecp_electrons"} of one element in the run's molecule: ``base_route``,
+    except that a PP-route element in an sfX2C molecule (``set_model_hamiltonian``: the partner is an
+    X2C-route element) is all-electron with ANO-RCC-VnZP (``_x2c_member``).  PySCF's sfX2C refuses
+    ECPs (NotImplementedError: CsAu, KI, BaI, LaI, 2026-12-03 coverage sweep), and the two library
+    families do not meet: cc-pVnZ-PP covers Cu-Kr, Y-Xe, Hf-Rn, cc-pVnZ-X2C K Ca Rb Sr Cs Ba Fr Ra
+    and the f block."""
+    import os
+    base = base_route(element)
+    if base["route"] == ROUTE_PSEUDOPOTENTIAL and os.environ.get(MODEL_HAMILTONIAN_ENV) == "SFX2C1E":
+        return {"route": ROUTE_X2C, "reason": "PP_ELEMENT_IN_SFX2C1E_MOLECULE_ANO_RCC", "ecp_electrons": 0}
+    return base
+
+
+@lru_cache(maxsize=None)
+def base_route(element: str) -> dict:
+    """{"route", "reason", "ecp_electrons"} for one element alone (rules in the module docstring)."""
     z = _z(element)
     if z <= 36:
         if all(load_basis(name, element) is not None for name in NR_ROUTE_SERIES):
@@ -266,8 +280,10 @@ def _x2c_member(element: str, family: str) -> str:
     even-tempered e-aug-cc-pVQZ-X2C where BSE has no aug- set), def2-XZVPPD -> the
     augmented X2C set of the same cardinal."""
     low = family.lower()
-    if low.endswith(("-x2c", "-dk3")):
+    if low.endswith(("-x2c", "-dk3")) or low.startswith(("ano-rcc", "d-ano-rcc")):
         return family
+    if base_route(element)["route"] == ROUTE_PSEUDOPOTENTIAL:
+        return _ano_member(family)
     if low in _DEF2_CARDINAL:
         family = f"aug-cc-pV{_DEF2_CARDINAL[low]}Z"
         low = family.lower()
@@ -280,6 +296,27 @@ def _x2c_member(element: str, family: str) -> str:
     if low.startswith("aug-") and load_basis(name, element) is None:
         name = "e-" + name  # even-tempered augmentation of cc-pVXZ-X2C
     return prefix + name
+
+
+ANO_X2C_FAMILY = "ANO-RCC-V{x}ZP"   # all-electron member of a PP-route element in an sfX2C molecule
+
+
+def _ano_member(family: str) -> str:
+    """ANO-RCC-VnZP of the family's cardinal (aug-cc-pwCVTZ, aug-cc-pVTZ, def2-TZVPPD -> ANO-RCC-VTZP;
+    d- kept, built by ``resolve_named_basis``); relativistically contracted, as diffuse as
+    aug-cc-pVnZ-PP and built for core correlation, the Route B choice for partners beyond Kr.
+    No 5Z member exists: the X2C route stops at Q (X2C_ROUTE_CARDINALS)."""
+    import re
+    low = family.lower()
+    prefix = "d-" if low.startswith("d-") else ""
+    if low.removeprefix("d-") in _DEF2_CARDINAL:
+        letter = _DEF2_CARDINAL[low.removeprefix("d-")]
+    else:
+        m = re.search(r"v([dtq5-9])z", low)
+        if m is None:
+            raise ValueError(f"no cardinal in basis family {family!r}")
+        letter = m.group(1).upper()
+    return prefix + ANO_X2C_FAMILY.format(x=letter)
 
 
 def basis_name_for(element: str, family: str) -> str:
@@ -449,7 +486,7 @@ def pyscf_valence_space(atoms: Sequence[str], charge: int, basis: str) -> dict |
 
 def requires_x2c(atoms: Sequence[str]) -> bool:
     """True when an X2C-route element is present: the whole molecule then uses sfX2C."""
-    return any(element_route(el)["route"] == ROUTE_X2C for el in dict.fromkeys(atoms))
+    return any(base_route(el)["route"] == ROUTE_X2C for el in dict.fromkeys(atoms))
 
 
 def routed(element: str) -> bool:
