@@ -49,10 +49,11 @@ def test_route_selection():
     assert rb.route_b_element("Tb", "O") == "Tb" and rb.route_b_element("O", "Pr") == "Pr"
     assert rb.route_b_element("La", "O") is None and rb.route_b_element("Lu", "O") is None
     assert rb.route_b_element("Pr", "F") == "Pr" and rb.route_b_pair("H", "Tb") == ("Tb", "H")
-    assert rb.route_b_unavailable("Pr", "Cs").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_unavailable("Pr", "Cs") is None and rb.route_b_pair("Cs", "Pr") == ("Pr", "Cs")
+    assert rb.route_b_unavailable("Pr", "Rf").startswith("ROUTE_B_NOT_AVAILABLE")
     assert rb.route_b_pair("U", "O") == ("U", "O") and rb.route_b_pair("Cl", "Pa") == ("Pa", "Cl")
     assert rb.route_b_unavailable("U", "O") is None
-    assert rb.route_b_unavailable("U", "Cs").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_unavailable("U", "Cs") is None and rb.route_b_pair("U", "Xe") == ("U", "Xe")
     assert rb.route_b_pair("Th", "O") is None and rb.route_b_pair("Ac", "O") is None
     assert rb.route_b_unavailable("Th", "O") is None and rb.route_b_unavailable("O", "H") is None
 
@@ -102,12 +103,22 @@ def test_unconverged_configuration_close_in_scf_blocks(tmp_path, monkeypatch):
     assert rb.final_verdict(rec)["outcome"] == "UNRESOLVED"
 
 
-def test_workflow_fails_closed_for_open_f_pairs_outside_the_model(tmp_path):
+def test_workflow_fails_closed_beyond_lr(tmp_path):
     from openea_benchmark.workflow import main
-    assert main(["--atoms", "Pr", "Cs", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
-    verdict = json.loads((tmp_path / "PrCs" / "final_verdict.json").read_text())
-    assert verdict["final_verdict"]["outcome"] == "UNRESOLVED"
-    assert verdict["final_verdict"]["blocking"][0].startswith("ROUTE_B_NOT_AVAILABLE")
+    assert main(["--atoms", "Pr", "Rf", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 2
+    verdict = json.loads((tmp_path / "PrRf" / "final_verdict.json").read_text())
+    assert verdict["final_verdict"] == "ELEMENT_NOT_SUPPORTED" and verdict["elements"] == {"Rf": "BEYOND_LR"}
+
+
+@pytest.mark.parametrize("metal", ["Pr", "Tb", "Yb", "U", "Lr"])
+def test_every_open_f_pair_up_to_lr_has_a_route_b_model(metal):
+    """The element limit is the end of the actinides (2026-12-03): every partner H-Lr of a Route B
+    f element has a model, so ``route_b_unavailable`` never fires below Rf."""
+    from pyscf.data.elements import ELEMENTS
+    missing = [ELEMENTS[z] for z in range(1, 104)
+               if rb.route_b_unavailable(metal, ELEMENTS[z]) or not rb.route_b_pair(metal, ELEMENTS[z])]
+    assert missing == []
+    assert rb.partner_model("Rf") is None
 
 
 def test_workflow_runs_route_b_for_a_lanthanide_monoxide(tmp_path, monkeypatch):
@@ -304,7 +315,7 @@ def fake_point_aufbau(spec):
 
 
 def test_aufbau_partner_route_end_to_end_with_fake_points(tmp_path):
-    assert rb.partner_model("Li") == "aufbau" and rb.partner_model("O") == "ionic" and rb.partner_model("Cs") is None
+    assert rb.partner_model("Li") == "aufbau" and rb.partner_model("O") == "ionic" and rb.partner_model("Cs") == "aufbau"
     assert rb.route_b_pair("Li", "Tb") == ("Tb", "Li") and rb.scout_f_counts("Tb", "Li", 0) == [7, 8, 9, 10]
     assert rb.covalent_distance("Tb", "Li") == pytest.approx(3.22, abs=0.011)
     rec = rb.run_route_b(element="Tb", partner="Li", output_dir=tmp_path / "rb", point_fn=fake_point_aufbau,
@@ -365,7 +376,8 @@ def test_two_open_shells_configuration_and_pairs():
     assert occ[2] == (2 + 1 + 1, 2 + 1) and occ[-2] == (2 + 1 + 1, 2)   # [Xe] 3d 4d; f alpha; Fe d (beta m = 2)
     assert d.partner_shell("Fe") == "3d" and d.partner_shell("Gd") == "4f" and d.partner_shell("Cu") == ""
     assert rb.partner_counts("Fe") == [6, 7, 8] and rb.partner_counts("Ni") == [8, 9, 10]
-    assert rb.partner_counts("Tb") == [8, 9, 10] and rb.partner_counts("La") == [0, 1, 2]
+    assert rb.partner_counts("Tb") == [7, 8, 9, 10] and rb.partner_counts("La") == [0, 1, 2]
+    assert rb.partner_counts("Th") == [0, 1, 2, 3]          # Th 6d2 7s2 is f0
     assert rb.route_b_pair("Gd", "Tb") == ("Tb", "Gd") == rb.route_b_pair("Tb", "Gd")
     assert rb.route_b_pair("Tb", "Tb") == ("Tb", "Tb") and rb.route_b_pair("Fe", "U") == ("U", "Fe")
     assert rb.partner_model("Fe") == "open_shell" and rb.partner_model("Cu") == "aufbau"
@@ -431,7 +443,7 @@ def test_metal_ion_spin_excludes_rest_and_partner_shell():
     assert two.metal_spin == 6 and two.spin == 10
 
 
-@pytest.mark.parametrize("partner", ["Li", "C", "Fe", "Gd", "Cu"])
+@pytest.mark.parametrize("partner", ["Li", "C", "Fe", "Gd", "Cu", "Xe", "He", "Cs", "Hg", "Pb", "W", "Fr", "Th"])
 def test_scouted_configurations_are_consistent_for_pyscf(partner):
     """Electron count and 2S have the same parity for the metal ion, the partner ion and the
     molecule of every configuration the screen builds from scout records (the PySCF check
@@ -453,3 +465,122 @@ def test_scouted_configurations_are_consistent_for_pyscf(partner):
             if cfg.p_shell:
                 n_partner = d.atomic_number(partner) - (d.atomic_number(partner) - d.partner_shell_core(partner) - cfg.n_p)
                 assert (n_partner - (len(cfg.p_alpha) - len(cfg.p_beta))) % 2 == 0
+
+
+def test_partner_cores_and_frozen_cores_beyond_xe():
+    """Beyond Xe (2026-12-03): Hf-At on a [Xe]4f14 core, Fr Ra on [Rn], noble gases all core;
+    valence frozen cores from ``heavy_elements``, core-valence [Kr]4d10 (Cs-Rn) / +4f14 (Fr Ra)."""
+    from openea_benchmark.axial import ln_diatomic as d
+    cores = {x: d.partner_core(d.atomic_number(x)) for x in
+             ("He", "Ar", "Xe", "Cs", "Ba", "Hf", "Pt", "Hg", "Pb", "At", "Rn", "Fr", "Ra")}
+    assert cores == {"He": 2, "Ar": 18, "Xe": 54, "Cs": 54, "Ba": 54, "Hf": 68, "Pt": 68, "Hg": 78, "Pb": 78,
+                     "At": 78, "Rn": 86, "Fr": 86, "Ra": 86}
+    assert [d.partner_core(z) for z in (28, 29, 30, 35, 36, 46, 47, 53)] == [18, 28, 28, 28, 36, 36, 46, 46]
+    assert d.closed_per_l(68) == {0: 5, 1: 4, 2: 2, 3: 1} and d.closed_per_m(68)[3] == 1
+    assert d.closed_per_l(78) == {0: 5, 1: 4, 2: 3, 3: 1} and d.closed_per_m(46)[2] == 2 and d.closed_per_m(78)[2] == 4    # 3d 4d 5d + 4f
+    assert d.rest_electrons("Tb", "Pb", 0, 8) == 3 + 4 and d.rest_electrons("Tb", "Xe", -1, 8) == 4
+    assert d.rest_electrons("Tb", "Cu", 0, 9) == 2 + 1 and d.rest_electrons("Tb", "Hg", 0, 9) == 2 + 2
+    assert d.rest_electrons("U", "Fr", 0, 3) == 3 + 1
+    assert d.partner_shell("W") == "5d" and d.partner_shell_core("W") == 68
+    assert rb.partner_counts("Hf") == [2, 3, 4] and rb.partner_counts("W") == [4, 5, 6] and rb.partner_counts("Pt") == [8, 9, 10]
+    assert {x: rb.partner_model(x) for x in ("Cs", "Hg", "Tl", "Xe", "Rn", "Fr", "At", "Po", "Bi", "Ta")} == {
+        "Cs": "aufbau", "Hg": "aufbau", "Tl": "aufbau", "Xe": "aufbau", "Rn": "aufbau", "Fr": "aufbau",
+        "At": "ionic", "Po": "ionic", "Bi": "ionic", "Ta": "open_shell"}
+    assert d.molecular_closed_per_m("At")[0] == 11 + 15            # [Xe] + [Rn] (At-: 4f 5d 6s 6p closed)
+    assert d.metal_valence_electrons("Tb", "Bi", 0) == 8
+    assert d.frozen_core_counts("Tb", "Pb") == (23, 39) and d.frozen_core_counts("Tb", "Hf") == (23, 34)
+    assert d.frozen_core_counts("Tb", "Cs") == (23, 27) and d.frozen_core_counts("U", "Ra") == (39, 43)
+    assert d.frozen_core_counts("Tb", "Hg", cv=True) == (14, 23) and d.frozen_core_counts("Tb", "Ra", cv=True) == (14, 30)
+    assert d.partner_cv_frozen("Xe") == 14 and d.partner_cv_frozen("Rn") == 23 and d.partner_cv_frozen("He") == 0
+    assert d.partner_cv_frozen("Kr") == d.frozen_core_counts("Tb", "Kr")[1] == 14    # no pwCV for Kr: core frozen
+    shells = d.partner_basis("Rn", "D")
+    assert isinstance(shells, list) and d.partner_basis("Rn", "D", cv=True) == shells
+
+
+def test_scout_frontier_takes_the_f_orbitals_before_the_core():
+    """A partner 4f14 core orbital above an occupied metal 4f (Hf, Ta) is core, not rest: the f
+    orbitals of a block are picked by f weight before the lowest ones are counted as core."""
+    import types
+
+    import numpy as np
+    from openea_benchmark.axial import rest_scout as rs
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    c = np.eye(4)
+    c[0, 2], c[2, 2] = np.sqrt(0.1), np.sqrt(0.9)      # rest orbital with a little metal f
+    st = types.SimpleNamespace(element="Tb", partner="Hf", ints=types.SimpleNamespace(ovlp=np.eye(4)),
+                               f_mask=np.array([True, False, False, False]), p_mask=None)
+    # m = 3 block: metal 4f (-2.0), Hf 4f core (-1.0, one m = 3 orbital of [Xe]4f14), rest (-0.5); virtual 0.2
+    res = types.SimpleNamespace(mo_coeff=(c, c), mo_energy=([-2.0, -1.0, -0.5, 0.2],) * 2,
+                                mo_m=([3, 3, 3, 3],) * 2, nocc=(3, 3))
+    out = rs.frontier(st, res, LnXConfig((3,), ()))
+    assert out[0]["homo"] == (-0.5, 3) and out[0]["lumo"] == (0.2, 3)
+
+
+def fake_point_vdw(spec):
+    """Tb-Xe: SCF repulsive at every distance, CCSD(T) wells at 4.60 (neutral) / 4.50 A (anion)."""
+    import math
+
+    from openea_benchmark.axial import ln_diatomic as d
+    rec = {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "seconds": 0.0}
+    if spec.so:
+        return {**rec, "status": "COMPLETED", "delta_so_hartree": -0.002, "delta_so_hf_hartree": -0.0019,
+                "omega_twice": 1}
+    cfg = rb._config(spec)
+    anion = d.molecular_charge(spec.element, spec.partner, cfg) == -1
+    wall = 0.05 * math.exp(-2.0 * (spec.r - 3.0))
+    well = -100.0 - (0.01 if anion else 0.0) + 0.2 * abs(cfg.nf - 9) + 0.002 * (cfg.nf == 9 and 6 - cfg.m_l) \
+        + 0.01 * (spec.r - (4.50 if anion else 4.60)) ** 2
+    e_scf = well + 0.5 + wall + 0.02          # monotonic in r over the whole grid
+    if not spec.methods:
+        return {**rec, "status": "COMPLETED", "e_scf": e_scf, "scf_converged": True, "correlation": {},
+                "f_purity": {"a3": 1.0}, "scf_model": "frozen_f" if spec.freeze_f else "free"}
+    corr = {"ccsd(t)": well - e_scf}
+    if "ccsdt" in spec.methods:
+        corr["ccsdt"] = corr["ccsd(t)"] - 0.0005
+    if spec.cv:
+        corr = {"val_ccsd(t)": -0.5, "cv_ccsd(t)": -0.6}
+    return {**rec, "status": "COMPLETED", "e_scf": e_scf, "scf_converged": True, "correlation": corr,
+            "f_purity": {"a3": 1.0}, "scf_model": "free"}
+
+
+def test_correlated_screen_scan_when_the_scf_scan_has_no_minimum(tmp_path):
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    ref = LnXConfig((3, 2, 1, 0, -1, -2, -3), (3, 2), rest=((0, 1, 1),))
+    grid = tuple(round(3.34 + 0.1 * i, 2) for i in range(-7, 8))
+    scf = rb.screen_distance("Tb", "Xe", tmp_path, fake_point_vdw, ref=ref, grid=grid)
+    assert scf["status"] == "MINIMUM_AT_SCAN_EDGE" and scf["edge"] == "outer" and scf["energy"] == "scf"
+    scan = rb.bound_screen_distance("Tb", "Xe", tmp_path, fake_point_vdw, ref=ref, grid=grid)
+    assert scan["status"] == "SCANNED" and scan["energy"] == "ccsd(t)" and scan["scf_scan"]["edge"] == "outer"
+    assert scan["r_screen"] == pytest.approx(4.60, abs=0.021) and "4.64" in scan["points"] and scan["weak"]
+    bonded = rb.bound_screen_distance("Tb", "O", tmp_path / "o", fake_point)     # SCF minimum inside: 3 CC points
+    assert bonded["energy"] == "ccsd(t)" and len(bonded["points"]) == 3 and bonded["r_screen"] == pytest.approx(1.80, abs=0.021)
+    assert not bonded["weak"]
+
+
+def test_noble_gas_partner_route_end_to_end_with_fake_points(tmp_path):
+    rec = rb.run_route_b(element="Tb", partner="Xe", output_dir=tmp_path / "rb", point_fn=fake_point_vdw,
+                         scout_fn=fake_scout)
+    assert rec["status"] == "CLEARED" and rec["partner_model"] == "aufbau"
+    assert rec["screen_distance"]["energy"] == "ccsd(t)" and rec["screen_distance"]["r_screen"] == pytest.approx(4.6, abs=0.03)
+    r_e = {role: c["selection"]["minimum"]["r_e"] for role, c in rec["charges"].items()}
+    assert r_e["neutral"] == pytest.approx(4.60, abs=0.01) and r_e["anion"] == pytest.approx(4.50, abs=0.01)
+    assert all(c["screen"]["walk_step"] == rb.WALK_STEP_WEAK_ANGSTROM for c in rec["charges"].values())
+    assert 0.1 < rec["ea0_ev"] < 0.5
+
+
+def test_correlated_screen_scan_descends_from_a_misplaced_scf_minimum(tmp_path):
+    """Closed-shell partner: a shallow SCF minimum far out (3.90 A), the CCSD(T) one at 3.30 A,
+    beyond the 0.6 A reach of the aTZ walk; the aDZ descent finds it."""
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+
+    def fn(spec):
+        rec = {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "status": "COMPLETED",
+               "scf_converged": True, "f_purity": {"a3": 1.0}, "scf_model": "frozen_f"}
+        e_scf = -100.0 + 0.002 * (spec.r - 3.90) ** 2
+        total_e = -100.5 + 0.05 * (spec.r - 3.30) ** 2
+        return {**rec, "e_scf": e_scf, "correlation": {"ccsd(t)": total_e - e_scf} if spec.methods else {}}
+    ref = LnXConfig((3, 2, 1, 0, -1, -2, -3), (3, 2), rest=((0, 1, 1),))
+    grid = tuple(round(3.34 + 0.1 * i, 2) for i in range(-7, 8))
+    scan = rb.bound_screen_distance("Tb", "Zn", tmp_path, fn, ref=ref, grid=grid)
+    assert scan["scf_scan"]["status"] == "SCANNED" and scan["scf_scan"]["r_screen"] == pytest.approx(3.90, abs=0.021)
+    assert scan["status"] == "SCANNED" and scan["r_screen"] == pytest.approx(3.30, abs=0.021) and scan["weak"]

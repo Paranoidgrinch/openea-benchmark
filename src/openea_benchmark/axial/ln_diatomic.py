@@ -28,13 +28,14 @@ import numpy as np
 XE_CORE = 54
 RN_CORE = 86
 Z = {"H": 1, "N": 7, "O": 8, "F": 9, "P": 15, "S": 16, "Cl": 17, "As": 33, "Se": 34, "Br": 35,
-     "Sb": 51, "Te": 52, "I": 53,
+     "Sb": 51, "Te": 52, "I": 53, "Bi": 83, "Po": 84, "At": 85,
      "La": 57, "Ce": 58, "Pr": 59, "Nd": 60, "Pm": 61, "Sm": 62, "Eu": 63, "Gd": 64, "Tb": 65, "Dy": 66,
      "Ho": 67, "Er": 68, "Tm": 69, "Yb": 70, "Lu": 71,
      "Ac": 89, "Th": 90, "Pa": 91, "U": 92, "Np": 93, "Pu": 94, "Am": 95, "Cm": 96, "Bk": 97, "Cf": 98,
      "Es": 99, "Fm": 100, "Md": 101, "No": 102, "Lr": 103}
 PARTNER_ACCEPTS = {"H": 1, "F": 1, "Cl": 1, "Br": 1, "I": 1, "O": 2, "S": 2, "Se": 2, "Te": 2,
-                   "N": 3, "P": 3, "As": 3, "Sb": 3}
+                   "N": 3, "P": 3, "As": 3, "Sb": 3,
+                   "At": 1, "Po": 2, "Bi": 3}       # 6p (2026-12-03): X^v- closes to [Rn]
 # Partners beyond Kr: no all-electron correlation-consistent set in the library (cc-pVnZ-X2C /
 # -DK stop at Kr there; Dyall's avnz are uncontracted, I av4z 252 functions).  ANO-RCC-VnZP:
 # all-electron, relativistically contracted, D/T/Q truncations of one primitive set, as diffuse
@@ -44,7 +45,13 @@ HEAVY_PARTNER_BASIS = "ANO-RCC-V{x}ZP"
 # Shells of the noble-gas cores (electrons -> shells as (n, l)).
 _SHELLS = ((1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2), (4, 0), (4, 1), (4, 2), (5, 0), (5, 1))
 NOBLE_CORES = {0: (), 2: _SHELLS[:1], 10: _SHELLS[:3], 18: _SHELLS[:5], 36: _SHELLS[:8], 54: _SHELLS[:11],
-               86: _SHELLS[:11] + ((4, 3), (5, 2), (6, 0), (6, 1))}
+               68: _SHELLS[:11] + ((4, 3),),
+               86: _SHELLS[:11] + ((4, 3), (5, 2), (6, 0), (6, 1)),
+               # closed (n-1)d10 below an s / p valence: [Ar]3d10, [Kr]4d10, [Xe]4f14 5d10
+               28: _SHELLS[:6], 46: _SHELLS[:9], 78: _SHELLS[:11] + ((4, 3), (5, 2))}
+# [Xe]4f14: the closed core of the partners Hf-Pt (the 4f lies below the 5d / 6s valence; Hf4+ 4f
+# at -73 eV, Pb2+ -175 eV, X2C-HF ANO-RCC-VDZP).
+XE_4F_CORE = 68
 CV_FROZEN_LN = 14     # [Ar]3d10 of Ln frozen in the core-valence point; partner core correlated
 
 
@@ -78,16 +85,32 @@ def atomic_number(element: str) -> int:
 
 
 def noble_core(z: int) -> int:
-    """Electrons of the largest noble-gas core not above Z (the partner core of a ``rest``
-    configuration: Li, C, O [He]; Na, Al [Ne]; Cu, Ga [Ar] with 3d in the valence rest)."""
+    """Electrons of the largest noble-gas core not above Z (Li, C, O [He]; Na, Al [Ne])."""
     return max(c for c in NOBLE_GAS_CORES if c <= z)
+
+
+def partner_core(z: int) -> int:
+    """Electrons of a partner's closed core in a ``rest`` or open-shell configuration: the
+    noble-gas core; [Xe]4f14 for Hf-Pt (XE_4F_CORE, open-5d partners); with the closed
+    (n-1)d10 for Cu-Br, Ag-I, Au-At ([Ar]3d10, [Kr]4d10, [Xe]4f14 5d10), noble gases all core.
+    A d10 left in the aufbau rest is not kept closed (2026-12-03, TbHg / TbPb): the generic
+    valence order starts its delta blocks empty, and the empty UHF orbital of a localized d
+    shell lies above the valence (no self-interaction), so a d hole passes the aufbau test in
+    every rest spin sector."""
+    if 72 <= z <= 78:
+        return XE_4F_CORE
+    for first, last, core in ((29, 35, 28), (47, 53, 46), (79, 85, 78)):
+        if first <= z <= last:
+            return core
+    return noble_core(z)
 
 
 # Partners with an open shell of their own (two open shells, 2026-12-03): transition metals with
 # an open d shell (followed like the metal's f shell from the partner ion [Ar]/[Kr] + d^n) and the
 # f elements (partner ion core + f^n).  Cu Zn Ag Cd (closed d10) are aufbau partners instead.
 OPEN_D_PARTNERS = {"Sc": "3d", "Ti": "3d", "V": "3d", "Cr": "3d", "Mn": "3d", "Fe": "3d", "Co": "3d", "Ni": "3d",
-                   "Y": "4d", "Zr": "4d", "Nb": "4d", "Mo": "4d", "Tc": "4d", "Ru": "4d", "Rh": "4d", "Pd": "4d"}
+                   "Y": "4d", "Zr": "4d", "Nb": "4d", "Mo": "4d", "Tc": "4d", "Ru": "4d", "Rh": "4d", "Pd": "4d",
+                   "Hf": "5d", "Ta": "5d", "W": "5d", "Re": "5d", "Os": "5d", "Ir": "5d", "Pt": "5d"}
 
 
 def is_f_element(element: str) -> bool:
@@ -105,11 +128,11 @@ def partner_shell(partner: str) -> str:
 
 
 def partner_shell_core(partner: str) -> int:
-    """Electrons below the partner's open shell (its ion keeps them closed): [Ar] / [Kr] for an
-    open-d transition metal, [Xe] / [Rn] for an f element."""
+    """Electrons below the partner's open shell (its ion keeps them closed): [Ar] / [Kr] /
+    [Xe]4f14 for an open-d transition metal, [Xe] / [Rn] for an f element."""
     if is_f_element(partner):
         return F_SERIES[series_of(partner)].core
-    return noble_core(atomic_number(partner))
+    return partner_core(atomic_number(partner))
 
 
 def shell_arrangements(l: int, n: int) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -137,7 +160,10 @@ def cv_frozen_orbitals(element: str) -> int:
 def partner_cv_frozen(partner: str) -> int:
     """Partner orbitals frozen in the core-valence point: the shells below the (n-1) shell its
     core-valence set correlates (first row 1s correlated: none; second row 2s2p: 1s; third row
-    3s3p3d: [Ne]; fourth row 4s4p4d, ANO-RCC: [Ar]3d10).  Without a core-valence set
+    3s3p3d: [Ne]; fourth row 4s4p4d, ANO-RCC: [Ar]3d10; Cs-Rn [Kr]4d10 with 4f 5s 5p 5d
+    correlated, since 4f and 5s / 5p interleave from Hf to Bi (Hf4+ 5s -121, 5p -84, 4f -73 eV;
+    Tl3+ 5s -182, 4f -168 eV), while 4d lies 50 eV and more below them; Fr, Ra [Kr]4d10 4f14,
+    4f below 5s as in the actinides (Fr+ 4f -280, 5s -256 eV)).  Without a core-valence set
     (``partner_core_basis``: no aug-cc-pwCVnZ for Li, Be, Na, Mg, Ga-Br in PySCF or BSE) the
     partner keeps its valence frozen core and only the metal's sub-valence shells are added
     (2026-12-02: As, Se, Br had their 3s3p3d correlated in the valence aug-cc-pVTZ)."""
@@ -155,7 +181,11 @@ def partner_cv_frozen(partner: str) -> int:
         return 5
     if z <= 54:
         return 14
-    raise ValueError(f"{partner}: no core-valence partner model beyond Xe")
+    if z <= 86:
+        return 23
+    if z <= 88:
+        return 30
+    raise ValueError(f"{partner}: no core-valence partner model beyond Ra")
 
 
 def frozen_core_counts(element: str, partner: str, cv: bool = False) -> tuple[int, int]:
@@ -253,7 +283,7 @@ def closed_per_m(n_core_electrons: int) -> dict[int, int]:
 
 
 def partner_closed_per_m(partner: str) -> dict[int, int]:
-    return closed_per_m(Z[partner] + PARTNER_ACCEPTS[partner])
+    return closed_per_m(atomic_number(partner) + PARTNER_ACCEPTS[partner])
 
 
 def molecular_closed_per_m(partner: str, core: int = XE_CORE) -> dict[int, int]:
@@ -269,7 +299,7 @@ class LnXConfig:
     values; ``series`` "Ln" (4f 6s 5d) or "An" (5f 7s 6d).
 
     ``rest`` ((m, n_alpha, n_beta), ...): instead of the ionic model, every electron beyond the
-    two noble-gas cores (``noble_core`` of the partner) and the f shell, by m block (the partner's
+    two closed cores (``partner_core`` of the partner) and the f shell, by m block (the partner's
     valence electrons included, no charge transfer assumed; s and d fields then empty)."""
     f_alpha: tuple[int, ...]
     f_beta: tuple[int, ...] = ()
@@ -392,9 +422,9 @@ def screen_candidates(element: str, partner: str, charge: int, *, max_nd: int = 
 
 def core_per_m(element: str, partner: str) -> dict[int, int]:
     """Doubly occupied core orbitals per m of a ``rest`` configuration: the metal's [Xe] / [Rn]
-    and the partner's largest noble-gas core."""
+    and the partner's closed core (``partner_core``)."""
     occ = dict(closed_per_m(F_SERIES[series_of(element)].core))
-    for m, n in closed_per_m(noble_core(atomic_number(partner))).items():
+    for m, n in closed_per_m(partner_core(atomic_number(partner))).items():
         occ[m] = occ.get(m, 0) + n
     return occ
 
@@ -428,15 +458,15 @@ def ion_charge(element: str, cfg: LnXConfig) -> int:
 def molecular_charge(element: str, partner: str, cfg: LnXConfig) -> int:
     if cfg.rest or cfg.p_shell:
         zx = atomic_number(partner)
-        return ion_charge(element, cfg) + zx - noble_core(zx) - cfg.n_rest - cfg.n_p
+        return ion_charge(element, cfg) + zx - partner_core(zx) - cfg.n_rest - cfg.n_p
     return ion_charge(element, cfg) - PARTNER_ACCEPTS[partner]
 
 
 def rest_electrons(element: str, partner: str, charge: int, nf: int, n_p: int = 0) -> int:
-    """Electrons beyond both noble-gas cores, the f shell and the partner's open shell
-    (``LnXConfig.rest``)."""
+    """Electrons beyond both closed cores (the metal's noble-gas core, ``partner_core``), the f
+    shell and the partner's open shell (``LnXConfig.rest``)."""
     zx = atomic_number(partner)
-    return Z[element] - F_SERIES[series_of(element)].core - nf + zx - noble_core(zx) - n_p - charge
+    return Z[element] - F_SERIES[series_of(element)].core - nf + zx - partner_core(zx) - n_p - charge
 
 
 def _pyscf_basis(name: str, element: str) -> bool:

@@ -19,8 +19,15 @@ elements as partners keep their open shell as a second followed determinant from
 (``axial.ln_diatomic.partner_shell``, ``embedded_start``); the scout runs per partner count
 (``partner_counts``) and spin orientation (parallel / antiparallel to the metal's f shell), and the
 screen combines the f arrangements with the partner's maximum-M_L arrangement and its mirror.
-Of two f elements the heavier is the metal.  Other pairs (partners beyond Xe, noble gases) fail
-closed (ROUTE_B_NOT_AVAILABLE).
+Of two f elements the heavier is the metal.  Beyond Xe (2026-12-03): Cs Ba Au Hg Tl Pb Fr Ra
+are aufbau partners (closed cores ``axial.ln_diatomic.partner_core``: the (n-1)d10 of Cu-Br,
+Ag-I, Au-At is core, as a d10 in the aufbau rest ended with a d hole), Bi Po At ionic, Hf-Pt
+open-5d partners on [Xe]4f14; the noble gases are aufbau partners without rest electrons of
+their own.  The screen distance is that of the frozen-f CCSD(T)/aDZ curve, descended from the
+SCF scan minimum (``bound_screen_distance``): HF misses or misplaces the minimum of dispersion-
+and correlation-bound pairs (noble gases, closed-shell partners).
+Every pair of a Route B f element with an element up to Lr has a model; beyond Lr the workflow
+stops before computing (ELEMENT_NOT_SUPPORTED).
 Below, Ln stands for either series (4f 6s 5d of a lanthanide = 5f 7s 6d of an actinide).
 The steps below were developed on the monoxides (screen distance
 R_SCREEN_ANGSTROM); for other partners the screen distance comes from a frozen-f SCF scan
@@ -81,9 +88,14 @@ ROUTE_B_ELEMENTS = ROUTE_B_LANTHANIDES + ROUTE_B_ACTINIDES
 # up to Xe (all-electron bases: aug-cc-pVnZ to Kr, ANO-RCC-VnZP beyond).  Their configurations
 # come from the aufbau scout (``axial.rest_scout``): per f count the non-f electrons are placed by
 # the aufbau principle over the m blocks, no charge transfer assumed.
-# Closed d10 partners (Cu Zn Ag Cd): the d shell is part of the aufbau rest (no second open shell).
-GENERAL_PARTNERS = ("Li", "Na", "K", "Rb", "Be", "Mg", "Ca", "Sr", "B", "Al", "Ga", "In", "C", "Si", "Ge", "Sn",
-                    "Cu", "Zn", "Ag", "Cd")
+# Closed d10 partners (Cu Zn Ag Cd Au Hg) and the p-block behind them: the (n-1)d10 is closed core
+# (``axial.ln_diatomic.partner_core``), only their s / p electrons join the aufbau rest.  Beyond Xe
+# (2026-12-03) all-electron ANO-RCC-VnZP.  Noble gases: every electron of theirs is core, the rest
+# is the metal's alone.
+GENERAL_PARTNERS = ("Li", "Na", "K", "Rb", "Cs", "Fr", "Be", "Mg", "Ca", "Sr", "Ba", "Ra",
+                    "B", "Al", "Ga", "In", "Tl", "C", "Si", "Ge", "Sn", "Pb",
+                    "Cu", "Zn", "Ag", "Cd", "Au", "Hg",
+                    "He", "Ne", "Ar", "Kr", "Xe", "Rn")
 SCOUT_F_BELOW = 4           # f counts N-4 .. N-1 (N: metal electrons beyond its noble-gas core; UC 5f2 = N-4)
 SCREEN_KEEP_PER_SECTOR = 2  # aufbau partners: the lowest per rest sector of an f count go to CCSD(T)
 SCAN_HALF_WIDTH_ANGSTROM = 0.7   # aufbau partners: frozen-f scan R_cov +- this, 0.1 A steps
@@ -101,6 +113,8 @@ SCREEN_WINDOW_EV = 0.5
 COMPETITOR_RECHECK_EV = 0.1
 UNCONVERGED_SCF_MARGIN_EV = 4.0
 WALK_STEP_ANGSTROM = 0.02
+WALK_STEP_WEAK_ANGSTROM = 0.05     # dispersion-bound pairs (``bound_screen_distance`` "weak"): flat wells
+WEAK_SHIFT_ANGSTROM = 0.3          # CCSD(T) minimum this far from the SCF one: weakly bound
 WALK_MAX_STEPS = 30
 SO_VIRTUAL_CUTOFF_HARTREE = 5.0
 Q_ALLOWANCE_MIN_EV = 0.02
@@ -156,7 +170,7 @@ def route_b_unavailable(atom_a: str, atom_b: str) -> str | None:
     return (f"ROUTE_B_NOT_AVAILABLE: open-f element {open_f[0]}: route B covers Ce-Yb and Pa-Lr with "
             f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model), {'/'.join(GENERAL_PARTNERS)} "
             f"(aufbau scout), {'/'.join(OPEN_D_PARTNERS)} and the f elements (two open shells); "
-            f"not yet partners beyond Xe or noble gases")
+            f"no partner beyond Lr")
 
 
 def screen_candidates(element: str, charge: int, partner: str = "O"):
@@ -326,16 +340,17 @@ def covalent_distance(element: str, partner: str) -> float:
 
 def partner_counts(partner: str) -> list[int]:
     """Electron counts of the partner's open shell for the scout: an open-d transition metal
-    k-2 .. k (k: electrons beyond its noble-gas core, Fe d6 d7 d8), an f element N-3 .. N-1."""
-    from .axial.ln_diatomic import F_SERIES, atomic_number, is_f_element, noble_core, partner_shell, series_of
+    k-2 .. k (k: electrons beyond its core, Fe d6 d7 d8, W d4 d5 d6 on [Xe]4f14), an f element
+    N-SCOUT_F_BELOW .. N-1 as for the metal (Th f0 .. f3: 6d2 7s2 is f0, U f2 .. f5)."""
+    from .axial.ln_diatomic import F_SERIES, atomic_number, is_f_element, partner_core, partner_shell, series_of
     shell = partner_shell(partner)
     if not shell:
         return [0]
     cap = 2 * (2 * "spdf".index(shell[-1]) + 1)
     if is_f_element(partner):
         n = atomic_number(partner) - F_SERIES[series_of(partner)].core
-        return [k for k in range(n - 3, n) if 0 <= k <= cap]
-    k = atomic_number(partner) - noble_core(atomic_number(partner))
+        return [k for k in range(n - SCOUT_F_BELOW, n) if 0 <= k <= cap]
+    k = atomic_number(partner) - partner_core(atomic_number(partner))
     return [c for c in range(k - 2, k + 1) if 0 <= c <= cap]
 
 
@@ -433,34 +448,82 @@ def scout_reference(element: str, partner: str, scouts):
     return None if best is None else best[1]
 
 
-def screen_distance(element: str, partner: str, cache: Path, fn, ref=None, grid=R_SCAN_ANGSTROM) -> dict:
+def screen_distance(element: str, partner: str, cache: Path, fn, ref=None, grid=R_SCAN_ANGSTROM,
+                    methods: tuple = ()) -> dict:
     """Screen distance: frozen-f aDZ SCF scan (``grid``) of one neutral configuration (ionic
     model: 6s^1 without 5d where possible; aufbau partners: the scout's lowest sector), parabola
-    through the lowest point and its neighbours, rounded to the walk step."""
+    through the lowest point and its neighbours, rounded to the walk step.  ``methods``
+    ("ccsd(t)",): the same scan with CCSD(T) energies.  A minimum on the grid's edge is reported
+    with ``edge`` "inner" / "outer"."""
     if ref is None:
         cfgs = screen_candidates(element, 0, partner)
         ref = (next((c for c in cfgs if c.nd == 0 and c.ns == 1), None)
                or next((c for c in cfgs if c.nd == 0), None) or cfgs[0])
-    specs = [PointSpec(element, asdict(ref), r, "D", methods=(), freeze_f=True, partner=partner)
+    specs = [PointSpec(element, asdict(ref), r, "D", methods=tuple(methods), freeze_f=True, partner=partner)
              for r in grid]
-    pts = {s_.r: float(rec["e_scf"]) for s_, rec in zip(specs, _run_points(specs, cache, fn))
-           if rec["status"] == "COMPLETED" and rec.get("e_scf") is not None}
+    method = methods[0] if methods else None
+    pts = {s_.r: (total(rec, method) if method else float(rec["e_scf"]))
+           for s_, rec in zip(specs, _run_points(specs, cache, fn))
+           if rec["status"] == "COMPLETED" and rec.get("e_scf") is not None
+           and (method is None or method in (rec.get("correlation") or {}))}
+    kind = method or "scf"
     if len(pts) < 3:
-        return {"status": "SCAN_FAILED", "r_screen": R_SCREEN_ANGSTROM, "reference": ref.label()}
+        return {"status": "SCAN_FAILED", "r_screen": R_SCREEN_ANGSTROM, "reference": ref.label(), "energy": kind}
     rs = sorted(pts)
     i = min(range(len(rs)), key=lambda j: pts[rs[j]])
     r0 = rs[i]
-    status = "SCANNED"
+    out = {"status": "SCANNED"}
     if 0 < i < len(rs) - 1:
         x = np.array(rs[i - 1:i + 2]) - r0
         c = np.polyfit(x, [pts[r] for r in rs[i - 1:i + 2]], 2)
         if c[0] > 0:
             r0 = r0 - c[1] / (2 * c[0])
     else:
-        status = "MINIMUM_AT_SCAN_EDGE"
+        out = {"status": "MINIMUM_AT_SCAN_EDGE", "edge": "inner" if i == 0 else "outer"}
     r_screen = round(round(r0 / WALK_STEP_ANGSTROM) * WALK_STEP_ANGSTROM, 4)
-    return {"status": status, "r_screen": r_screen, "reference": ref.label(),
+    return {**out, "r_screen": r_screen, "reference": ref.label(), "energy": kind,
             "points": {f"{r:.2f}": e for r, e in sorted(pts.items())}}
+
+
+CORRELATED_SCAN_STEP_ANGSTROM = 0.1      # CCSD(T)/aDZ descent from the SCF scan minimum
+CORRELATED_SCAN_EXTENSION_ANGSTROM = 3.0  # at most this far from the SCF start
+CORRELATED_SCAN_R_MIN_ANGSTROM = 1.0
+
+
+def bound_screen_distance(element: str, partner: str, cache: Path, fn, ref=None,
+                          grid=R_SCAN_ANGSTROM) -> dict:
+    """Screen distance of the correlated curve: the frozen-f SCF scan (``screen_distance``) gives
+    the start, then frozen-f CCSD(T)/aDZ points in CORRELATED_SCAN_STEP_ANGSTROM steps around it,
+    extended (two per round) towards the lower edge until the lowest point lies inside, parabola
+    through it and its neighbours.  HF places the minimum of ionic and covalent bonds within a
+    few hundredths of an Angstrom but misses or misplaces it for dispersion- and correlation-bound
+    pairs (noble gases, closed-shell s2 / d10 s2 partners: SCF repulsive or a shallow minimum far
+    out), beyond the reach of the aTZ walk (WALK_MAX_STEPS x WALK_STEP_ANGSTROM).  If no CCSD(T)
+    point converges, the SCF distance stays (status of the SCF scan, ``cc_scan`` recorded).
+    ``weak``: no SCF minimum on the long side or the CCSD(T) one more than WEAK_SHIFT_ANGSTROM
+    away from it; the aTZ walk then steps WALK_STEP_WEAK_ANGSTROM (flat dispersion wells)."""
+    scf = screen_distance(element, partner, cache, fn, ref=ref, grid=grid)
+    if scf["status"] == "SCAN_FAILED":
+        return scf
+    step = CORRELATED_SCAN_STEP_ANGSTROM
+    r0 = scf["r_screen"]
+    lo, hi = max(r0 - CORRELATED_SCAN_EXTENSION_ANGSTROM, CORRELATED_SCAN_R_MIN_ANGSTROM), \
+        r0 + CORRELATED_SCAN_EXTENSION_ANGSTROM
+    rs = {round(r0 + k * step, 4) for k in (-1, 0, 1)}
+    while True:
+        cc = screen_distance(element, partner, cache, fn, ref=ref, grid=tuple(sorted(rs)), methods=("ccsd(t)",))
+        if cc["status"] == "SCAN_FAILED":
+            return {**scf, "cc_scan": cc}
+        edge = cc.get("edge")
+        weak = scf.get("edge") == "outer" or abs(cc["r_screen"] - r0) > WEAK_SHIFT_ANGSTROM
+        if edge is None:
+            return {**cc, "scf_scan": scf, "weak": weak}
+        new = ({round(min(rs) - k * step, 4) for k in (1, 2)} if edge == "inner"
+               else {round(max(rs) + k * step, 4) for k in (1, 2)})
+        new = {r for r in new if lo - 1e-9 <= r <= hi + 1e-9}
+        if not new:
+            return {**cc, "scf_scan": scf, "weak": weak}
+        rs |= new
 
 
 def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O",
@@ -554,9 +617,9 @@ def quartic_minimum(points: Mapping[float, float], masses: tuple[float, float]) 
 
 
 def walk_minimum(element: str, row: Mapping[str, Any], cache: Path, fn, masses, partner: str = "O",
-                 r_screen: float = R_SCREEN_ANGSTROM) -> dict:
+                 r_screen: float = R_SCREEN_ANGSTROM, step: float = WALK_STEP_ANGSTROM) -> dict:
     """Step 4: aTZ downhill walk from the screen distance (five points around the lowest)."""
-    pts = {round(r_screen + d * WALK_STEP_ANGSTROM, 4): None for d in (-2, -1, 0, 1, 2)}
+    pts = {round(r_screen + d * step, 4): None for d in (-2, -1, 0, 1, 2)}
     for _ in range(WALK_MAX_STEPS):
         missing = [r for r, e in pts.items() if e is None]
         for r, rec in zip(missing, _run_points([PointSpec(element, row["config"], r, "T", freeze_f=row["freeze_f"],
@@ -569,7 +632,7 @@ def walk_minimum(element: str, row: Mapping[str, Any], cache: Path, fn, masses, 
         i = min(range(len(rs)), key=lambda j: pts[rs[j]])
         if 2 <= i <= len(rs) - 3:
             break
-        pts[round(rs[0] - WALK_STEP_ANGSTROM if i < 2 else rs[-1] + WALK_STEP_ANGSTROM, 4)] = None
+        pts[round(rs[0] - step if i < 2 else rs[-1] + step, 4)] = None
     else:
         raise RuntimeError(f"{row['label']}: no aTZ minimum within {WALK_MAX_STEPS} steps")
     return quartic_minimum(pts, masses)
@@ -632,7 +695,8 @@ def select_charge(element: str, charge: int, screen: Mapping[str, Any], cache: P
     ranked.sort(key=lambda row: row["e_screen_so"])
     selected, history = ranked[0], []
     for _ in range(2):
-        mn = walk_minimum(element, selected, cache, fn, masses, partner, r_screen)
+        mn = walk_minimum(element, selected, cache, fn, masses, partner, r_screen,
+                          screen.get("walk_step", WALK_STEP_ANGSTROM))
         history.append({"label": selected["label"], **mn})
         e_sel = mn["e_min"] + selected["delta_so_screen"]
         rivals = [row for row in ranked if row is not selected
@@ -728,10 +792,10 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         grid = tuple(round(r_cov + 0.1 * i, 2) for i in range(-round(SCAN_HALF_WIDTH_ANGSTROM / 0.1),
                                                               round(SCAN_HALF_WIDTH_ANGSTROM / 0.1) + 1))
         print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan of {ref.label()})", flush=True)
-        scan = screen_distance(element, partner, cache, point_fn, ref=ref, grid=grid)
+        scan = bound_screen_distance(element, partner, cache, point_fn, ref=ref, grid=grid)
     else:
         print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan)", flush=True)
-        scan = screen_distance(element, partner, cache, point_fn)
+        scan = bound_screen_distance(element, partner, cache, point_fn)
     record["screen_distance"] = scan
     r_screen = scan["r_screen"]
     if model in ("aufbau", "open_shell"):
@@ -750,6 +814,7 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         if cfgs is not None and not cfgs:
             return {"status": "UNRESOLVED", "reason": f"aufbau scout: no configuration for charge {q}"}
         out = {"screen": screen_charge(element, q, cache, point_fn, partner, r_screen, cfgs=cfgs)}
+        out["screen"]["walk_step"] = WALK_STEP_WEAK_ANGSTROM if scan.get("weak") else WALK_STEP_ANGSTROM
         if out["screen"]["status"] != "SCREENED":
             return {**out, "status": "UNRESOLVED",
                     "reason": f"screen: {out['screen'].get('blocking') or out['screen']['status']}"}

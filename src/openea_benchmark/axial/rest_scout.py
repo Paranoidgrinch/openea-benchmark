@@ -29,6 +29,7 @@ from .ln_diatomic import (F_SERIES, LnXConfig, embedded_start, molecular_charge,
 
 FILL_ORDER = (0, 0, 1, -1, 0, 1, -1, 2, -2, 0, 1, -1, 2, -2, 0, 3, -3)
 AUFBAU_TOL_HARTREE = 1e-3
+SCOUT_F_PURITY_MIN = 0.8       # as the route's screen: every followed f orbital stays metal 4f / 5f
 MAX_OUTER = 10
 # An occupation that does not converge with free f orbitals and the standard level shift (0.1 Eh)
 # is retried with the f orbitals of the ion frozen, level shift RESCUE_LEVEL_SHIFT and PySCF's
@@ -131,9 +132,12 @@ def frontier(st: ScoutSetup, res, cfg: LnXConfig) -> list[dict]:
         fw, pw = _f_weight(st, c), _p_weight(st, c)
         homo, lumo = None, None
         for m in np.unique(ms[:nocc]):
-            cols = sorted((j for j in range(nocc) if ms[j] == m), key=lambda j: e[j])[core.get(int(m), 0):]
+            # the f orbitals first (largest f weight), then the core as the lowest of the others:
+            # a partner's 4f14 core (Hf: -73 eV in Hf4+) may lie above the metal's occupied 4f
+            block = sorted((j for j in range(nocc) if ms[j] == m), key=lambda j: e[j])
             n_f = sum(1 for x in f_ms if x == m)
-            f_cols = set(sorted(cols, key=lambda j: -fw[j])[:n_f])
+            f_cols = set(sorted(block, key=lambda j: -fw[j])[:n_f])
+            cols = [j for j in block if j not in f_cols][core.get(int(m), 0):]
             n_p = sum(1 for x in p_ms if x == m)
             p_cols = set(sorted((j for j in cols if j not in f_cols), key=lambda j: -pw[j])[:n_p])
             for j in cols:
@@ -149,7 +153,9 @@ def frontier(st: ScoutSetup, res, cfg: LnXConfig) -> list[dict]:
 def aufbau_sector(st: ScoutSetup, n_rest_alpha: int, n_rest_beta: int, *, max_outer: int = MAX_OUTER,
                   max_cycle: int = 150, verbose: bool = False) -> dict:
     """Steps 1-4 for one rest spin: the visited occupations and the aufbau determinant."""
+    from .ln_oxide import f_purity
     from .scf import axial_uhf
+    closed_f = dict(F_SERIES[st.series].ion_closed).get(3, 0)
     rest = initial_rest(n_rest_alpha, n_rest_beta)
     dm, visited, status = st.start, [], "MAX_OUTER"
     for _ in range(max_outer):
@@ -163,8 +169,10 @@ def aufbau_sector(st: ScoutSetup, n_rest_alpha: int, n_rest_beta: int, *, max_ou
             res = axial_uhf(st.ints, occ, st.start, reference=st.reference, level_shift=RESCUE_LEVEL_SHIFT,
                             follow="update", max_cycle=RESCUE_MAX_CYCLE, diis_space=12, diis_start=2,
                             freeze_reference=True, conv_tol_grad=RESCUE_CONV_TOL_GRAD)
+        purity = f_purity(st.mol, st.ints, res, cfg, closed_f=closed_f)
         row = {"rest": [list(t) for t in rest], "label": cfg.label(), "e_scf": res.e_tot,
-               "converged": bool(res.converged), "s2": res.s2, "scf_model": model}
+               "converged": bool(res.converged), "s2": res.s2, "scf_model": model,
+               "f_purity_min": round(min(purity.values(), default=1.0), 3)}
         visited.append(row)
         if verbose:
             print(f"  {cfg.label()}  E = {res.e_tot:.6f}  conv {res.converged}  {model}", flush=True)
@@ -183,7 +191,11 @@ def aufbau_sector(st: ScoutSetup, n_rest_alpha: int, n_rest_beta: int, *, max_ou
             break
         ca, cb = res.mo_coeff
         dm = (ca[:, :res.nocc[0]] @ ca[:, :res.nocc[0]].T, cb[:, :res.nocc[1]] @ cb[:, :res.nocc[1]].T)
-    done = [v for v in visited if v["converged"]]
+    # an f electron that left the metal's f shell (TbPb, 2026-12-03: the f beta m = 2 electron in
+    # Pb 5d, the determinant then f8 under an f9 label, 3.8 eV "below" the real f9 sector)
+    done = [v for v in visited if v["converged"] and v["f_purity_min"] >= SCOUT_F_PURITY_MIN]
+    if status == "AUFBAU" and visited[-1]["f_purity_min"] < SCOUT_F_PURITY_MIN:
+        status = "F_LOST"
     best = (visited[-1] if status == "AUFBAU" else min(done, key=lambda v: v["e_scf"]) if done else None)
     return {"status": status, "visited": visited, "selected": best,
             "n_rest": [n_rest_alpha, n_rest_beta]}
