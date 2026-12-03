@@ -256,3 +256,31 @@ def test_m_blocked_symcc_ccsd_t_equals_dense_ccpy(reference, monkeypatch):
     assert blocked["ccsd"] == pytest.approx(dense["ccsd"], abs=1e-8)
     assert blocked["ccsd(t)"] == pytest.approx(dense["ccsd(t)"], abs=1e-8)
     assert diag["ccsd"]["engine"] == "SYMCC_M_BLOCKS"
+
+
+def test_gccsd_retries_with_shifted_denominators(monkeypatch):
+    """A GCCSD that does not converge is retried with the scalar CC's denominator shift (DIIS 12,
+    twice the iterations); the shifted solution is the unshifted one (TbAt SO point, 2026-12-03)."""
+    from pyscf.cc import gccsd
+
+    from openea_benchmark.axial.scf import axial_uhf
+    from openea_benchmark.axial.soc import GCCSD_MAX_CYCLE, axial_ghf, ghf_cc, spinor_start
+    mol = gto.M(atom="N 0 0 0; H 0 0 1.037", basis="cc-pvdz", spin=2, symmetry="C1", verbose=0)
+    ints = axial_integrals(mol, cholesky_tol=1e-8)
+    u = axial_uhf(ints, X3, minao_density(mol, ints))
+    n = ints.hcore.shape[0]
+    h = np.block([[ints.hcore, np.zeros((n, n))], [np.zeros((n, n)), ints.hcore]])
+    g = axial_ghf(ints, h, spinor_start(u, False)[0])
+    plain = ghf_cc(ints, h, g, 2)
+    assert plain["retried_with_shift"] is False
+    original, calls = gccsd.GCCSD.kernel, []
+
+    def kernel(self, *args, **kwargs):
+        calls.append((self.level_shift, self.max_cycle, self.diis_space))
+        if len(calls) == 1:
+            self.max_cycle = 2              # the first attempt cannot converge
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(gccsd.GCCSD, "kernel", kernel)
+    shifted = ghf_cc(ints, h, g, 2)
+    assert shifted["retried_with_shift"] and calls[1] == (0.3, 2 * GCCSD_MAX_CYCLE, 12)
+    assert shifted["ccsd(t)"] == pytest.approx(plain["ccsd(t)"], abs=1e-7)

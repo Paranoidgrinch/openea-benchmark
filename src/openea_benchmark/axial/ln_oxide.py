@@ -211,6 +211,7 @@ def soc_increment(element: str, cfg: LnConfig, r: float, x: str = "D", *, freeze
     """Delta_SO = E[X2C-1e 2c] - E[its scalar part] of the lowest Omega component, GHF and
     GCCSD(T), from the axial UHF determinant of ``cfg`` (soc.py)."""
     from openea_benchmark.adaptive.stage3_execution import valence_frozen_core_orbitals
+    from .cc import CCNotConverged
     from .soc import axial_ghf, ghf_cc, spinor_hcore, spinor_start
     mol, ints, res, _ = oxide_scf(element, cfg, r, x, cholesky_tol=cholesky_tol, freeze_f=freeze_f,
                                   uncontract_ln=uncontract_ln)
@@ -228,9 +229,12 @@ def soc_increment(element: str, cfg: LnConfig, r: float, x: str = "D", *, freeze
             return {"status": f"GHF_{label}_NOT_CONVERGED"}
         out[label] = {"hf": g.e_tot}
         if "ccsd(t)" in methods:
-            c = ghf_cc(ints, h, g, nfz, virtual_cutoff=virtual_cutoff)
+            try:     # a failed point is recorded (the route fails closed), never raised into the pool
+                c = ghf_cc(ints, h, g, nfz, virtual_cutoff=virtual_cutoff)
+            except CCNotConverged as exc:
+                return {"status": f"GCCSD_{label.upper()}_NOT_CONVERGED: {exc}"}
             out[label].update({"ccsd": g.e_tot + c["ccsd"], "ccsd(t)": g.e_tot + c["ccsd(t)"],
-                               "n_virtual": c["n_virtual"]})
+                               "n_virtual": c["n_virtual"], "retried_with_shift": c.get("retried_with_shift", False)})
     out["delta_so_hartree"] = {k: out["so"][k] - out["sf"][k] for k in ("hf", "ccsd", "ccsd(t)") if k in out["so"]}
     return out
 

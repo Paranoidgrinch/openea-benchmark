@@ -702,6 +702,7 @@ def diatomic_soc_increment(element: str, partner: str, cfg: LnXConfig, r: float,
     """Delta_SO of the lowest Omega component (GHF + GCCSD(T), uncontracted Ln basis); the
     monoxide procedure of ``ln_oxide.soc_increment`` for any partner."""
     from openea_benchmark.adaptive.stage3_execution import valence_frozen_core_orbitals
+    from .cc import CCNotConverged
     from .soc import axial_ghf, ghf_cc, spinor_hcore, spinor_start
     mol, ints, res, _ = diatomic_scf(element, partner, cfg, r, x, freeze_f=freeze_f, uncontract_ln=True)
     if not res.converged:
@@ -724,8 +725,11 @@ def diatomic_soc_increment(element: str, partner: str, cfg: LnXConfig, r: float,
                 return {"status": f"FROZEN_CORE_UNDEFINED: {exc}"}
             if nfz != 2 * valence_frozen_core_orbitals(mol):
                 return {"status": f"FROZEN_CORE_UNDEFINED: {nfz} != 2 x {valence_frozen_core_orbitals(mol)}"}
-            c = ghf_cc(ints, h, g, nfz, virtual_cutoff=virtual_cutoff)
+            try:     # a failed point is recorded (the route fails closed), never raised into the pool
+                c = ghf_cc(ints, h, g, nfz, virtual_cutoff=virtual_cutoff)
+            except CCNotConverged as exc:
+                return {"status": f"GCCSD_{label.upper()}_NOT_CONVERGED: {exc}"}
             out[label].update({"ccsd": g.e_tot + c["ccsd"], "ccsd(t)": g.e_tot + c["ccsd(t)"],
-                               "n_virtual": c["n_virtual"]})
+                               "n_virtual": c["n_virtual"], "retried_with_shift": c.get("retried_with_shift", False)})
     out["delta_so_hartree"] = {k: out["so"][k] - out["sf"][k] for k in ("hf", "ccsd", "ccsd(t)") if k in out["so"]}
     return out

@@ -213,6 +213,7 @@ def ghf_cc(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, nfrozen: i
         return _ghf_cc_run(ints, h2, ghf, c, nocc, nmo, with_t, conv_tol)
 
 
+GCCSD_MAX_CYCLE = 200
 GCCSD_OVERHEAD = 1.4     # smaller integral blocks, amplitudes and PySCF temporaries
 
 
@@ -261,7 +262,7 @@ def _ghf_cc_run(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, c: np
     mf.converged = True
     mycc = cc.GCCSD(mf)
     mycc.conv_tol = conv_tol
-    mycc.max_cycle = 200
+    mycc.max_cycle = GCCSD_MAX_CYCLE
     mycc.verbose = 0
     mycc.get_e_hf = lambda *args, **kwargs: ghf.e_tot   # the carrier mf has no integrals
     eris = gccsd._PhysicistsERIs()
@@ -278,10 +279,23 @@ def _ghf_cc_run(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, c: np
     eris.ovvv = block(o, v, v, v)
     eris.vvvv = block(v, v, v, v)
     mycc.kernel(eris=eris)
+    retried = False
     if not mycc.converged:
-        from .cc import CCNotConverged
-        raise CCNotConverged(f"GCCSD: no convergence (E_corr {mycc.e_corr:.6f})")
-    out = {"ccsd": float(mycc.e_corr), "converged": True, "n_virtual": nmo - nocc}
+        # Second attempt as for the scalar CC (``axial.cc``): virtual denominators shifted by
+        # RETRY_ENERGY_SHIFT (PySCF subtracts the shifted diagonal from Fvv as well, so the
+        # solution is unchanged), DIIS 12, twice the iterations, from MP2 amplitudes again.
+        # TbAt 4f9 6s1 at 3.44 A, 2026-12-03: unshifted GCCSD not converged in 200 iterations.
+        from .cc import RETRY_ENERGY_SHIFT, RETRY_ITERATION_FACTOR, CCNotConverged
+        first = float(mycc.e_corr)
+        mycc.level_shift = RETRY_ENERGY_SHIFT
+        mycc.diis_space = max(mycc.diis_space, 12)
+        mycc.max_cycle = RETRY_ITERATION_FACTOR * GCCSD_MAX_CYCLE
+        mycc.kernel(eris=eris)
+        if not mycc.converged:
+            raise CCNotConverged(f"GCCSD: no convergence (E_corr {first:.6f}; with shift {RETRY_ENERGY_SHIFT} "
+                                 f"{mycc.e_corr:.6f})")
+        retried = True
+    out = {"ccsd": float(mycc.e_corr), "converged": True, "n_virtual": nmo - nocc, "retried_with_shift": retried}
     if with_t:
         out["ccsd(t)"] = out["ccsd"] + gccsd_t_energy(mycc.t1, mycc.t2, eris)
     return out
