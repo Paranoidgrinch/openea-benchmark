@@ -49,10 +49,10 @@ def test_route_selection():
     assert rb.route_b_element("Tb", "O") == "Tb" and rb.route_b_element("O", "Pr") == "Pr"
     assert rb.route_b_element("La", "O") is None and rb.route_b_element("Lu", "O") is None
     assert rb.route_b_element("Pr", "F") == "Pr" and rb.route_b_pair("H", "Tb") == ("Tb", "H")
-    assert rb.route_b_unavailable("Pr", "Fe").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_unavailable("Pr", "Cs").startswith("ROUTE_B_NOT_AVAILABLE")
     assert rb.route_b_pair("U", "O") == ("U", "O") and rb.route_b_pair("Cl", "Pa") == ("Pa", "Cl")
     assert rb.route_b_unavailable("U", "O") is None
-    assert rb.route_b_unavailable("U", "Fe").startswith("ROUTE_B_NOT_AVAILABLE")
+    assert rb.route_b_unavailable("U", "Cs").startswith("ROUTE_B_NOT_AVAILABLE")
     assert rb.route_b_pair("Th", "O") is None and rb.route_b_pair("Ac", "O") is None
     assert rb.route_b_unavailable("Th", "O") is None and rb.route_b_unavailable("O", "H") is None
 
@@ -104,8 +104,8 @@ def test_unconverged_configuration_close_in_scf_blocks(tmp_path, monkeypatch):
 
 def test_workflow_fails_closed_for_open_f_pairs_outside_the_model(tmp_path):
     from openea_benchmark.workflow import main
-    assert main(["--atoms", "Pr", "Fe", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
-    verdict = json.loads((tmp_path / "PrFe" / "final_verdict.json").read_text())
+    assert main(["--atoms", "Pr", "Cs", "--output", str(tmp_path), "--quadruples-basis", "cc-pvdz"]) == 0
+    verdict = json.loads((tmp_path / "PrCs" / "final_verdict.json").read_text())
     assert verdict["final_verdict"]["outcome"] == "UNRESOLVED"
     assert verdict["final_verdict"]["blocking"][0].startswith("ROUTE_B_NOT_AVAILABLE")
 
@@ -304,7 +304,7 @@ def fake_point_aufbau(spec):
 
 
 def test_aufbau_partner_route_end_to_end_with_fake_points(tmp_path):
-    assert rb.partner_model("Li") == "aufbau" and rb.partner_model("O") == "ionic" and rb.partner_model("Fe") is None
+    assert rb.partner_model("Li") == "aufbau" and rb.partner_model("O") == "ionic" and rb.partner_model("Cs") is None
     assert rb.route_b_pair("Li", "Tb") == ("Tb", "Li") and rb.scout_f_counts("Tb", "Li", 0) == [7, 8, 9, 10]
     assert rb.covalent_distance("Tb", "Li") == pytest.approx(3.22, abs=0.011)
     rec = rb.run_route_b(element="Tb", partner="Li", output_dir=tmp_path / "rb", point_fn=fake_point_aufbau,
@@ -353,3 +353,103 @@ def test_screen_keeps_every_rest_sector_within_the_scf_window(tmp_path):
     out = rb.screen_charge("Tb", 0, tmp_path, fn, partner="C", r_screen=2.0, cfgs=cfgs)
     assert out["status"] == "SCREENED" and len(cc_labels) == 4
     assert sum(" v[0:3/1" in lab for lab in cc_labels) == 2 and sum(" v[0:2/2" in lab for lab in cc_labels) == 2
+
+
+def test_two_open_shells_configuration_and_pairs():
+    from openea_benchmark.axial import ln_diatomic as d
+    f8 = (3, 2, 1, 0, -1, -2, -3)
+    cfg = d.LnXConfig(f8, (3,), rest=((0, 2, 1), (1, 1, 1)), p_shell="3d", p_alpha=(2, 1, 0, -1, -2), p_beta=(2,))
+    assert cfg.label() == "4f8[a3,2,1,0,-1,-2,-3;b3] X3d6[a2,1,0,-1,-2;b2] v[0:2/1 1:1/1] ML=7 2S=11"
+    assert d.molecular_charge("Tb", "Fe", cfg) == 0 and d.rest_electrons("Tb", "Fe", 0, 8, 6) == 5
+    occ = d.molecular_occupation(cfg, "Fe", "Tb")
+    assert occ[2] == (2 + 1 + 1, 2 + 1) and occ[-2] == (2 + 1 + 1, 2)   # [Xe] 3d 4d; f alpha; Fe d (beta m = 2)
+    assert d.partner_shell("Fe") == "3d" and d.partner_shell("Gd") == "4f" and d.partner_shell("Cu") == ""
+    assert rb.partner_counts("Fe") == [6, 7, 8] and rb.partner_counts("Ni") == [8, 9, 10]
+    assert rb.partner_counts("Tb") == [8, 9, 10] and rb.partner_counts("La") == [0, 1, 2]
+    assert rb.route_b_pair("Gd", "Tb") == ("Tb", "Gd") == rb.route_b_pair("Tb", "Gd")
+    assert rb.route_b_pair("Tb", "Tb") == ("Tb", "Tb") and rb.route_b_pair("Fe", "U") == ("U", "Fe")
+    assert rb.partner_model("Fe") == "open_shell" and rb.partner_model("Cu") == "aufbau"
+    assert d.shell_arrangements(2, 6)[0] == ((2, 1, 0, -1, -2), (2,))
+    from openea_benchmark.axial.rest_scout import partner_arrangement
+    assert partner_arrangement("Fe", 6, -1) == ("3d", (2,), (2, 1, 0, -1, -2))
+
+
+def fake_scout_open(element, partner, charge, nf, r, n_p=0, orient=1):
+    """Partner shell parallel lower; rest all sigma."""
+    from openea_benchmark.axial import ln_diatomic as d
+    from openea_benchmark.axial.rest_scout import partner_arrangement, rest_spins
+    fa, fb = d.f_arrangements(nf)[0]
+    shell, pa, pb = partner_arrangement(partner, n_p, orient)
+    n_rest = d.rest_electrons(element, partner, charge, nf, n_p)
+    sectors = []
+    if n_rest >= 0:
+        na, nb = rest_spins(n_rest)[0]
+        sectors.append({"status": "AUFBAU", "n_rest": [na, nb], "visited": [],
+                        "selected": {"rest": [[0, na, nb]] if n_rest else [], "label": "x",
+                                     "e_scf": -100.0 + 0.1 * abs(nf - 9) + 0.05 * abs(n_p - 7) + (0.02 if orient < 0 else 0)}})
+    return {"element": element, "partner": partner, "charge": charge, "nf": nf, "r": r, "basis": "D",
+            "f_alpha": list(fa), "f_beta": list(fb), "n_rest": n_rest, "sectors": sectors, "core": 54,
+            "p_shell": shell, "p_alpha": list(pa), "p_beta": list(pb), "n_p": n_p, "orient": orient}
+
+
+def fake_point_open(spec):
+    from openea_benchmark.axial import ln_diatomic as d
+    rec = {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "seconds": 0.0}
+    if spec.so:
+        return {**rec, "status": "COMPLETED", "delta_so_hartree": -0.002, "delta_so_hf_hartree": -0.0019, "omega_twice": 1}
+    cfg = rb._config(spec)
+    anion = d.molecular_charge(spec.element, spec.partner, cfg) == -1
+    e = (-100.0 - (0.03 if anion else 0.0) + 0.2 * abs(cfg.nf - 9) + 0.1 * abs(cfg.n_p - 7)
+         + (0.01 if len(cfg.p_beta) > len(cfg.p_alpha) else 0.0) + 0.002 * (10 - cfg.m_l) * (cfg.nf == 9)
+         + 0.3 * (spec.r - (2.80 if anion else 2.75)) ** 2)
+    corr = {"ccsd(t)": -0.5}
+    if "ccsdt" in spec.methods:
+        corr["ccsdt"] = -0.5005
+    if spec.cv:
+        corr = {"val_ccsd(t)": -0.5, "cv_ccsd(t)": -0.6}
+    return {**rec, "status": "COMPLETED", "e_scf": e + 0.5, "scf_converged": True,
+            "correlation": corr if spec.methods else {}, "f_purity": {"a3": 1.0}, "scf_model": "free"}
+
+
+def test_open_shell_partner_route_end_to_end_with_fake_points(tmp_path):
+    rec = rb.run_route_b(element="Tb", partner="Fe", output_dir=tmp_path / "rb", point_fn=fake_point_open,
+                         scout_fn=fake_scout_open)
+    assert rec["status"] == "CLEARED" and rec["partner_model"] == "open_shell"
+    sel = {role: c["selection"]["selected"]["label"] for role, c in rec["charges"].items()}
+    assert all(lab.startswith("4f9[") and " X3d7[" in lab for lab in sel.values())
+    names = {p.name for p in (tmp_path / "rb" / "points").iterdir() if p.name.startswith("scout_")}
+    assert any("_p7+_" in n for n in names) and any("_p7-_" in n for n in names)
+
+
+def test_metal_ion_spin_excludes_rest_and_partner_shell():
+    """The metal ion of a rest / two-shell configuration has only its own f (s, d) spin (TbLi f9
+    v[0:2/1]: Tb2+ 4f9 2S=5, not the molecule's 2S=6, which PySCF refused for 63 electrons)."""
+    from openea_benchmark.axial import ln_diatomic as d
+    cfg = d.LnXConfig((3, 2, 1, 0, -1, -2, -3), (3, 2), rest=((0, 2, 1),))
+    assert cfg.metal_spin == 5 and cfg.spin == 6 and d.ion_charge("Tb", cfg) == 2
+    two = d.LnXConfig((3, 2, 1, 0, -1, -2, -3), (3,), rest=((0, 1, 0),), p_shell="3d", p_alpha=(2, 1, 0, -1, -2), p_beta=(2, 1))
+    assert two.metal_spin == 6 and two.spin == 10
+
+
+@pytest.mark.parametrize("partner", ["Li", "C", "Fe", "Gd", "Cu"])
+def test_scouted_configurations_are_consistent_for_pyscf(partner):
+    """Electron count and 2S have the same parity for the metal ion, the partner ion and the
+    molecule of every configuration the screen builds from scout records (the PySCF check
+    that the fake-point tests never reach)."""
+    from openea_benchmark.axial import ln_diatomic as d
+    scouts = []
+    for q in (0, -1):
+        for nf in rb.scout_f_counts("Tb", partner, q):
+            for n_p in rb.partner_counts(partner):
+                for orient in ((1, -1) if d.partner_shell(partner) else (1,)):
+                    rec = fake_scout_open("Tb", partner, q, nf, 3.0, n_p, orient)
+                    scouts.append({"status": "COMPLETED", **rec})
+    for q in (0, -1):
+        cfgs = rb.scout_configurations("Tb", partner, q, scouts)
+        assert cfgs
+        for cfg in cfgs:
+            assert (65 - d.ion_charge("Tb", cfg) - cfg.metal_spin) % 2 == 0
+            assert (65 + d.atomic_number(partner) - q - cfg.spin) % 2 == 0
+            if cfg.p_shell:
+                n_partner = d.atomic_number(partner) - (d.atomic_number(partner) - d.partner_shell_core(partner) - cfg.n_p)
+                assert (n_partner - (len(cfg.p_alpha) - len(cfg.p_beta))) % 2 == 0

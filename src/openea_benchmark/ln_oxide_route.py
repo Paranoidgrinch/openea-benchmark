@@ -13,9 +13,14 @@ picture: their configurations come from the aufbau scout (``axial.rest_scout``),
 f shell one Hund determinant and places every other electron beyond both noble-gas cores by
 the aufbau principle over the m blocks; it runs at the covalent distance for a reference, then
 after the frozen-f scan at the screen distance for f counts N-3 .. N-1 of both charges, and its
-sectors times every f arrangement replace ``screen_candidates``.  Other pairs with an open f shell
-(two open shells: f-element or transition-metal partners; partners beyond Xe) fail closed
-(ROUTE_B_NOT_AVAILABLE).
+sectors times every f arrangement replace ``screen_candidates``.  Closed-d10 partners (Cu Zn Ag Cd)
+are aufbau partners.  Two open shells (2026-12-03): open-d transition metals (Sc-Ni, Y-Pd) and f
+elements as partners keep their open shell as a second followed determinant from the partner ion
+(``axial.ln_diatomic.partner_shell``, ``embedded_start``); the scout runs per partner count
+(``partner_counts``) and spin orientation (parallel / antiparallel to the metal's f shell), and the
+screen combines the f arrangements with the partner's maximum-M_L arrangement and its mirror.
+Of two f elements the heavier is the metal.  Other pairs (partners beyond Xe, noble gases) fail
+closed (ROUTE_B_NOT_AVAILABLE).
 Below, Ln stands for either series (4f 6s 5d of a lanthanide = 5f 7s 6d of an actinide).
 The steps below were developed on the monoxides (screen distance
 R_SCREEN_ANGSTROM); for other partners the screen distance comes from a frozen-f SCF scan
@@ -76,7 +81,9 @@ ROUTE_B_ELEMENTS = ROUTE_B_LANTHANIDES + ROUTE_B_ACTINIDES
 # up to Xe (all-electron bases: aug-cc-pVnZ to Kr, ANO-RCC-VnZP beyond).  Their configurations
 # come from the aufbau scout (``axial.rest_scout``): per f count the non-f electrons are placed by
 # the aufbau principle over the m blocks, no charge transfer assumed.
-GENERAL_PARTNERS = ("Li", "Na", "K", "Rb", "Be", "Mg", "Ca", "Sr", "B", "Al", "Ga", "In", "C", "Si", "Ge", "Sn")
+# Closed d10 partners (Cu Zn Ag Cd): the d shell is part of the aufbau rest (no second open shell).
+GENERAL_PARTNERS = ("Li", "Na", "K", "Rb", "Be", "Mg", "Ca", "Sr", "B", "Al", "Ga", "In", "C", "Si", "Ge", "Sn",
+                    "Cu", "Zn", "Ag", "Cd")
 SCOUT_F_BELOW = 4           # f counts N-4 .. N-1 (N: metal electrons beyond its noble-gas core; UC 5f2 = N-4)
 SCREEN_KEEP_PER_SECTOR = 2  # aufbau partners: the lowest per rest sector of an f count go to CCSD(T)
 SCAN_HALF_WIDTH_ANGSTROM = 0.7   # aufbau partners: frozen-f scan R_cov +- this, 0.1 A steps
@@ -109,21 +116,27 @@ POINT_LIMIT_MB = 210000          # same per-point limit as the post-CC layer
 
 
 def partner_model(partner: str) -> str | None:
-    """"ionic" (closed-shell anion partner, ``PARTNER_ACCEPTS``), "aufbau" (GENERAL_PARTNERS) or None."""
-    from .axial.ln_diatomic import PARTNER_ACCEPTS
+    """"ionic" (closed-shell anion partner, ``PARTNER_ACCEPTS``), "aufbau" (GENERAL_PARTNERS),
+    "open_shell" (a partner with an open shell of its own: open-d transition metals and f
+    elements, ``axial.ln_diatomic.partner_shell``) or None."""
+    from .axial.ln_diatomic import PARTNER_ACCEPTS, partner_shell
     if partner in PARTNER_ACCEPTS:
         return "ionic"
-    return "aufbau" if partner in GENERAL_PARTNERS else None
+    if partner in GENERAL_PARTNERS:
+        return "aufbau"
+    return "open_shell" if partner_shell(partner) else None
 
 
 def route_b_pair(atom_a: str, atom_b: str) -> tuple[str, str] | None:
     """(f element, partner) of a pair Route B treats: Ce-Yb or Pa-Lr with a main-group partner of
-    the ionic model (``axial.ln_diatomic.PARTNER_ACCEPTS``) or of the aufbau scout
-    (GENERAL_PARTNERS), else None."""
-    for ln, x in ((atom_a, atom_b), (atom_b, atom_a)):
-        if ln in ROUTE_B_ELEMENTS and partner_model(x):
-            return ln, x
-    return None
+    the ionic model (``axial.ln_diatomic.PARTNER_ACCEPTS``), of the aufbau scout
+    (GENERAL_PARTNERS) or with an open shell of its own; of two such f elements the heavier is the
+    metal (the first atom for homonuclear pairs), else None."""
+    from .axial.ln_diatomic import atomic_number
+    pairs = [(ln, x) for ln, x in ((atom_a, atom_b), (atom_b, atom_a)) if ln in ROUTE_B_ELEMENTS and partner_model(x)]
+    if not pairs:
+        return None
+    return max(pairs, key=lambda t: atomic_number(t[0]))
 
 
 def route_b_element(atom_a: str, atom_b: str) -> str | None:
@@ -139,10 +152,11 @@ def route_b_unavailable(atom_a: str, atom_b: str) -> str | None:
     if not open_f or route_b_pair(atom_a, atom_b):
         return None
     from .axial.ln_diatomic import PARTNER_ACCEPTS
+    from .axial.ln_diatomic import OPEN_D_PARTNERS
     return (f"ROUTE_B_NOT_AVAILABLE: open-f element {open_f[0]}: route B covers Ce-Yb and Pa-Lr with "
-            f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model) and {'/'.join(GENERAL_PARTNERS)} "
-            f"(aufbau scout); not yet two open shells (f-element, transition-metal partners) or "
-            f"partners beyond Xe")
+            f"{'/'.join(sorted(PARTNER_ACCEPTS))} (ionic axial model), {'/'.join(GENERAL_PARTNERS)} "
+            f"(aufbau scout), {'/'.join(OPEN_D_PARTNERS)} and the f elements (two open shells); "
+            f"not yet partners beyond Xe or noble gases")
 
 
 def screen_candidates(element: str, charge: int, partner: str = "O"):
@@ -310,10 +324,27 @@ def covalent_distance(element: str, partner: str) -> float:
     return round(round(r / WALK_STEP_ANGSTROM) * WALK_STEP_ANGSTROM, 4)
 
 
-def scout_task(element: str, partner: str, charge: int, nf: int, r: float, cache: str, scout_fn=None) -> dict:
+def partner_counts(partner: str) -> list[int]:
+    """Electron counts of the partner's open shell for the scout: an open-d transition metal
+    k-2 .. k (k: electrons beyond its noble-gas core, Fe d6 d7 d8), an f element N-3 .. N-1."""
+    from .axial.ln_diatomic import F_SERIES, atomic_number, is_f_element, noble_core, partner_shell, series_of
+    shell = partner_shell(partner)
+    if not shell:
+        return [0]
+    cap = 2 * (2 * "spdf".index(shell[-1]) + 1)
+    if is_f_element(partner):
+        n = atomic_number(partner) - F_SERIES[series_of(partner)].core
+        return [k for k in range(n - 3, n) if 0 <= k <= cap]
+    k = atomic_number(partner) - noble_core(atomic_number(partner))
+    return [c for c in range(k - 2, k + 1) if 0 <= c <= cap]
+
+
+def scout_task(element: str, partner: str, charge: int, nf: int, r: float, cache: str, scout_fn=None,
+               n_p: int = 0, orient: int = 1) -> dict:
     """One aufbau scout (``axial.rest_scout.scout_f_count``), cached as JSON; a failure is
     returned but not cached."""
-    path = Path(cache) / f"scout_{element}{partner}_q{charge}_f{nf}_{r:.4f}.json"
+    tag = f"_p{n_p}{'+' if orient > 0 else '-'}" if partner_model(partner) == "open_shell" else ""
+    path = Path(cache) / f"scout_{element}{partner}_q{charge}_f{nf}{tag}_{r:.4f}.json"
     if path.is_file():
         return json.loads(path.read_text())
     t0 = time.time()
@@ -321,19 +352,27 @@ def scout_task(element: str, partner: str, charge: int, nf: int, r: float, cache
         if scout_fn is None:
             from .axial.rest_scout import scout_f_count
             scout_fn = scout_f_count
-        rec = {"status": "COMPLETED", **scout_fn(element, partner, charge, nf, r)}
+        kw = {"n_p": n_p, "orient": orient} if tag else {}
+        rec = {"status": "COMPLETED", **scout_fn(element, partner, charge, nf, r, **kw)}
     except Exception as exc:  # noqa: BLE001 - recorded, the screen goes on without this f count
-        return {"status": "FAILED", "error": repr(exc), "charge": charge, "nf": nf, "r": r}
+        return {"status": "FAILED", "error": repr(exc), "charge": charge, "nf": nf, "r": r, "n_p": n_p, "orient": orient}
     rec["seconds"] = time.time() - t0
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(rec, default=float))
     return rec
 
 
-def run_scouts(element: str, partner: str, charges, r: float, cache: Path, scout_fn=None, nfs=None) -> list[dict]:
+def run_scouts(element: str, partner: str, charges, r: float, cache: Path, scout_fn=None, nfs=None,
+               p_counts=None, orients=(1, -1)) -> list[dict]:
+    """Scouts of every (charge, f count) and, with a partner shell, partner count and spin
+    orientation (parallel / antiparallel to the f shell)."""
     from .point_pool import run_parallel
-    jobs = [(element, partner, q, nf, round(r, 4), str(cache), scout_fn)
-            for q in charges for nf in (nfs if nfs is not None else scout_f_counts(element, partner, q))]
+    open_shell = partner_model(partner) == "open_shell"
+    variants = ([(n, o) for n in (p_counts if p_counts is not None else partner_counts(partner)) for o in orients]
+                if open_shell else [(0, 1)])
+    jobs = [(element, partner, q, nf, round(r, 4), str(cache), scout_fn, n_p, o)
+            for q in charges for nf in (nfs if nfs is not None else scout_f_counts(element, partner, q))
+            for n_p, o in variants]
     return run_parallel(scout_task, jobs, reserve_mb=[point_memory_mb(element, "D", partner=partner)] * len(jobs))
 
 
@@ -341,24 +380,31 @@ def _mirror(cfg):
     from dataclasses import replace
     return replace(cfg, f_alpha=tuple(sorted((-m for m in cfg.f_alpha), reverse=True)),
                    f_beta=tuple(sorted((-m for m in cfg.f_beta), reverse=True)),
-                   rest=tuple(sorted((-m, a, b) for m, a, b in cfg.rest)))
+                   rest=tuple(sorted((-m, a, b) for m, a, b in cfg.rest)),
+                   p_alpha=tuple(sorted((-m for m in cfg.p_alpha), reverse=True)),
+                   p_beta=tuple(sorted((-m for m in cfg.p_beta), reverse=True)))
 
 
 def scout_configurations(element: str, partner: str, charge: int, scouts) -> list:
     """Every Hund f arrangement of a scouted f count with each rest sector the scout selected
-    for it (one of each mirror pair M_L, -M_L, the one with M_L >= 0)."""
+    for it (one of each mirror pair M_L, -M_L, the one with M_L >= 0); with a partner shell
+    its scouted (maximum-M_L) arrangement and that arrangement mirrored, so the two open shells
+    couple their M_L both ways."""
     from .axial.ln_diatomic import LnXConfig, f_arrangements, molecular_charge, series_of
     series, out, seen = series_of(element), [], set()
     for rec in scouts:
         if rec.get("status") != "COMPLETED" or rec.get("charge") != charge:
             continue
+        p_shell = rec.get("p_shell") or ""
+        pa, pb = tuple(rec.get("p_alpha") or ()), tuple(rec.get("p_beta") or ())
+        p_variants = {(pa, pb), (tuple(sorted((-m for m in pa), reverse=True)), tuple(sorted((-m for m in pb), reverse=True)))}
         for sec in rec.get("sectors", ()):
             sel = sec.get("selected")
             if not sel:
                 continue
             rest = tuple(tuple(int(x) for x in t) for t in sel["rest"])
-            for fa, fb in f_arrangements(rec["nf"]):
-                cfg = LnXConfig(tuple(fa), tuple(fb), series=series, rest=rest)
+            for (fa, fb), (qa, qb) in ((f, q) for f in f_arrangements(rec["nf"]) for q in sorted(p_variants)):
+                cfg = LnXConfig(tuple(fa), tuple(fb), series=series, rest=rest, p_shell=p_shell, p_alpha=qa, p_beta=qb)
                 mirror = _mirror(cfg)
                 key = min(cfg.label(), mirror.label())
                 if key in seen:
@@ -381,7 +427,9 @@ def scout_reference(element: str, partner: str, scouts):
             sel = sec.get("selected")
             if sel and (best is None or sel["e_scf"] < best[0]):
                 best = (sel["e_scf"], LnXConfig(tuple(rec["f_alpha"]), tuple(rec["f_beta"]), series=series_of(element),
-                                                rest=tuple(tuple(int(x) for x in t) for t in sel["rest"])))
+                                                rest=tuple(tuple(int(x) for x in t) for t in sel["rest"]),
+                                                p_shell=rec.get("p_shell") or "", p_alpha=tuple(rec.get("p_alpha") or ()),
+                                                p_beta=tuple(rec.get("p_beta") or ())))
     return None if best is None else best[1]
 
 
@@ -666,12 +714,14 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
     model = partner_model(partner)
     record["partner_model"] = model
     scouts: list = []
-    if model == "aufbau":
+    if model in ("aufbau", "open_shell"):
         r_cov = covalent_distance(element, partner)
         print(f"[ROUTE B] {element}{partner}: aufbau scout at R_cov = {r_cov:.2f} A", flush=True)
         from .axial.ln_diatomic import F_SERIES, Z, series_of
         n_valence = Z[element] - F_SERIES[series_of(element)].core
-        first = run_scouts(element, partner, (0,), r_cov, cache, scout_fn, nfs=[n_valence - 2])
+        mid = partner_counts(partner)
+        first = run_scouts(element, partner, (0,), r_cov, cache, scout_fn, nfs=[n_valence - 2],
+                           p_counts=[mid[len(mid) // 2]], orients=(1,))
         ref = scout_reference(element, partner, first)
         if ref is None:
             return done(status="UNRESOLVED", reason=f"aufbau scout at R_cov failed: {first}")
@@ -684,7 +734,7 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         scan = screen_distance(element, partner, cache, point_fn)
     record["screen_distance"] = scan
     r_screen = scan["r_screen"]
-    if model == "aufbau":
+    if model in ("aufbau", "open_shell"):
         print(f"[ROUTE B] {element}{partner}: aufbau scouts at R = {r_screen:.2f} A", flush=True)
         scouts = run_scouts(element, partner, (0, -1), r_screen, cache, scout_fn)
         record["scouts"] = [{k: v for k, v in rec.items() if k != "sectors"} | {
@@ -696,7 +746,7 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
     def chain(role: str, q: int) -> dict:
         """Screen, selection and R_e energies of one charge (the two charges run side by side)."""
         print(f"[ROUTE B] {element}{partner} {role}: configuration screen at R = {r_screen:.2f} A", flush=True)
-        cfgs = scout_configurations(element, partner, q, scouts) if model == "aufbau" else None
+        cfgs = scout_configurations(element, partner, q, scouts) if model in ("aufbau", "open_shell") else None
         if cfgs is not None and not cfgs:
             return {"status": "UNRESOLVED", "reason": f"aufbau scout: no configuration for charge {q}"}
         out = {"screen": screen_charge(element, q, cache, point_fn, partner, r_screen, cfgs=cfgs)}

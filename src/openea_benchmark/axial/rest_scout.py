@@ -24,8 +24,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .ln_diatomic import (F_SERIES, LnXConfig, _outer, ion_orbitals, molecular_charge, molecular_occupation,
-                          partner_basis, rest_electrons, series_of)
+from .ln_diatomic import (F_SERIES, LnXConfig, embedded_start, molecular_charge, molecular_occupation,
+                          partner_shell, rest_electrons, series_of, shell_arrangements)
 
 FILL_ORDER = (0, 0, 1, -1, 0, 1, -1, 2, -2, 0, 1, -1, 2, -2, 0, 3, -3)
 AUFBAU_TOL_HARTREE = 1e-3
@@ -76,62 +76,71 @@ class ScoutSetup:
     start: tuple
     f_mask: np.ndarray            # axial AOs of the metal f shell
     series: str = "Ln"
+    p_shell: str = ""             # partner open shell (two open shells) and its arrangement
+    p_alpha: tuple = ()
+    p_beta: tuple = ()
+    p_mask: np.ndarray | None = None
     extra: dict = field(default_factory=dict)
 
+    def config(self, rest: tuple) -> LnXConfig:
+        return LnXConfig(self.f_alpha, self.f_beta, series=self.series, rest=rest, p_shell=self.p_shell,
+                         p_alpha=self.p_alpha, p_beta=self.p_beta)
 
-def setup(element: str, partner: str, f_alpha, f_beta, r: float, x: str = "D", cholesky_tol: float = 1e-8) -> ScoutSetup:
-    """Free f-only ion (core + f^n), molecular integrals, the f orbitals to follow and the start
-    density (ion + partner minao), as in ``ln_diatomic.diatomic_scf``."""
-    from pyscf import gto, scf
-    from .basis import axial_integrals
-    from .ln_oxide import _ln_basis
-    from .scf import embed_atomic_orbitals, minao_density
+
+def setup(element: str, partner: str, f_alpha, f_beta, r: float, x: str = "D", cholesky_tol: float = 1e-8,
+          p_shell: str = "", p_alpha=(), p_beta=()) -> ScoutSetup:
+    """Free f-only ion (core + f^n) and, with ``p_shell``, the partner ion (core + its open shell)
+    embedded, molecular integrals, the open-shell orbitals to follow and the start density
+    (``ln_diatomic.embedded_start``)."""
     series = series_of(element)
-    fcfg = LnXConfig(tuple(f_alpha), tuple(f_beta), series=series)
-    ln_basis = _ln_basis(element, x)
-    atom, ion = ion_orbitals(element, fcfg, ln_basis, cholesky_tol)
-    mol = gto.M(atom=f"{element} 0 0 0; {partner} 0 0 {r}",
-                basis={element: ln_basis, partner: partner_basis(partner, x)},
-                spin=(gto.charge(element) + gto.charge(partner)) % 2, verbose=0, max_memory=400000)
-    ints = axial_integrals(mol, hcore_ao=scf.UHF(mol).sfx2c1e().get_hcore(), cholesky_tol=cholesky_tol)
-    f_index = {spin: set(_outer(atom, ion, spin, 3, len((fcfg.f_alpha, fcfg.f_beta)[spin]))) for spin in (0, 1)}
-    dm_ln, ref = embed_atomic_orbitals(mol, ints, 0, atom, ion, lambda spin, j, m, w: j in f_index[spin])
-    on_ln = np.arange(mol.nao_nr()) < mol.aoslice_by_atom()[0][3]
-    dm_x = minao_density(mol, ints)
-    o = ~on_ln
-    start = (dm_ln[0] + dm_x[0] * np.outer(o, o), dm_ln[1] + dm_x[1] * np.outer(o, o))
+    fcfg = LnXConfig(tuple(f_alpha), tuple(f_beta), series=series, p_shell=p_shell, p_alpha=tuple(p_alpha),
+                     p_beta=tuple(p_beta))
+    from pyscf.data.elements import charge as z_of
+    mol, ints, ref, start, _ = embedded_start(element, partner, fcfg, r, x, cholesky_tol=cholesky_tol,
+                                              charge=0, spin=(z_of(element) + z_of(partner)) % 2)
     lval = np.concatenate([[mol.bas_angular(ib)] * (2 * mol.bas_angular(ib) + 1) * mol.bas_nctr(ib)
                            for ib in range(mol.nbas)])
+    on_ln = np.arange(mol.nao_nr()) < mol.aoslice_by_atom()[0][3]
+    p_mask = (~on_ln) & (lval == "spdf".index(p_shell[-1])) if p_shell else None
     return ScoutSetup(element, partner, tuple(f_alpha), tuple(f_beta), r, mol, ints, ref, start,
-                      on_ln & (lval == 3), series)
+                      on_ln & (lval == 3), series, p_shell, tuple(p_alpha), tuple(p_beta), p_mask)
 
 
 def _f_weight(st: ScoutSetup, c: np.ndarray) -> np.ndarray:
     return np.einsum("pj,pj->j", c[st.f_mask], (st.ints.ovlp @ c)[st.f_mask])
 
 
+def _p_weight(st: ScoutSetup, c: np.ndarray) -> np.ndarray:
+    if st.p_mask is None:
+        return np.zeros(c.shape[1])
+    return np.einsum("pj,pj->j", c[st.p_mask], (st.ints.ovlp @ c)[st.p_mask])
+
+
 def frontier(st: ScoutSetup, res, cfg: LnXConfig) -> list[dict]:
     """Per spin: the highest occupied rest orbital and the lowest empty non-f orbital (energy, m).
     Occupied orbitals of a block are core (the lowest, ``core_per_m``), f (the block's f count
-    with the largest f weight) and rest; empty orbitals with f weight above 1/2 are not rest
-    orbitals (the f count is fixed by the determinant)."""
+    with the largest f weight), the partner's open shell (its count with the largest weight on
+    that shell) and rest; empty orbitals with f or partner-shell weight above 1/2 are not rest
+    orbitals (those counts are fixed by the determinant)."""
     from .ln_diatomic import core_per_m
     core = core_per_m(st.element, st.partner)
     out = []
-    for spin, f_ms in ((0, cfg.f_alpha), (1, cfg.f_beta)):
+    for spin, f_ms, p_ms in ((0, cfg.f_alpha, cfg.p_alpha), (1, cfg.f_beta, cfg.p_beta)):
         c, e, ms = res.mo_coeff[spin], np.asarray(res.mo_energy[spin]), np.asarray(res.mo_m[spin])
         nocc = res.nocc[spin]
-        fw = _f_weight(st, c)
+        fw, pw = _f_weight(st, c), _p_weight(st, c)
         homo, lumo = None, None
         for m in np.unique(ms[:nocc]):
             cols = sorted((j for j in range(nocc) if ms[j] == m), key=lambda j: e[j])[core.get(int(m), 0):]
             n_f = sum(1 for x in f_ms if x == m)
             f_cols = set(sorted(cols, key=lambda j: -fw[j])[:n_f])
+            n_p = sum(1 for x in p_ms if x == m)
+            p_cols = set(sorted((j for j in cols if j not in f_cols), key=lambda j: -pw[j])[:n_p])
             for j in cols:
-                if j not in f_cols and (homo is None or e[j] > homo[0]):
+                if j not in f_cols and j not in p_cols and (homo is None or e[j] > homo[0]):
                     homo = (float(e[j]), int(m))
         for j in range(nocc, len(e)):
-            if fw[j] < 0.5 and (lumo is None or e[j] < lumo[0]):
+            if fw[j] < 0.5 and pw[j] < 0.5 and (lumo is None or e[j] < lumo[0]):
                 lumo = (float(e[j]), int(ms[j]))
         out.append({"homo": homo, "lumo": lumo})
     return out
@@ -144,7 +153,7 @@ def aufbau_sector(st: ScoutSetup, n_rest_alpha: int, n_rest_beta: int, *, max_ou
     rest = initial_rest(n_rest_alpha, n_rest_beta)
     dm, visited, status = st.start, [], "MAX_OUTER"
     for _ in range(max_outer):
-        cfg = LnXConfig(st.f_alpha, st.f_beta, series=st.series, rest=rest)
+        cfg = st.config(rest)
         occ = molecular_occupation(cfg, st.partner, st.element)
         res = axial_uhf(st.ints, occ, dm, reference=st.reference, level_shift=0.1, follow="update",
                         max_cycle=max_cycle, diis_space=12, diis_start=2)
@@ -187,13 +196,31 @@ def rest_spins(n_rest: int, max_unpaired: int | None = None) -> list[tuple[int, 
     return [((n_rest + u) // 2, (n_rest - u) // 2) for u in range(n_rest % 2, top + 1, 2)]
 
 
+def partner_arrangement(partner: str, n_p: int, orient: int) -> tuple[str, tuple, tuple]:
+    """(shell, alpha m values, beta m values) of the partner's open shell: its maximum-M_L Hund
+    arrangement, majority spin alpha (``orient`` +1, parallel to the f shell) or beta (-1)."""
+    shell = partner_shell(partner)
+    if not shell:
+        return "", (), ()
+    pa, pb = shell_arrangements("spdf".index(shell[-1]), n_p)[0]
+    return (shell, pa, pb) if orient > 0 else (shell, pb, pa)
+
+
 def scout_f_count(element: str, partner: str, charge: int, nf: int, r: float, x: str = "D",
-                  verbose: bool = False) -> dict:
-    """Aufbau sectors of one f count (its maximum-M_L Hund determinant) for every rest spin."""
+                  verbose: bool = False, n_p: int = 0, orient: int = 1) -> dict:
+    """Aufbau sectors of one f count (its maximum-M_L Hund determinant) for every rest spin; with
+    a partner shell for one partner count ``n_p`` and spin orientation ``orient``."""
     from .ln_diatomic import f_arrangements
     f_alpha, f_beta = f_arrangements(nf)[0]
-    st = setup(element, partner, f_alpha, f_beta, r, x)
-    n_rest = rest_electrons(element, partner, charge, nf)
+    p_shell, p_alpha, p_beta = partner_arrangement(partner, n_p, orient)
+    n_rest = rest_electrons(element, partner, charge, nf, n_p if p_shell else 0)
+    record = {"element": element, "partner": partner, "charge": charge, "nf": nf, "r": r, "basis": x,
+              "f_alpha": list(f_alpha), "f_beta": list(f_beta), "n_rest": n_rest, "sectors": [],
+              "core": F_SERIES[series_of(element)].core, "p_shell": p_shell, "p_alpha": list(p_alpha),
+              "p_beta": list(p_beta), "n_p": n_p if p_shell else 0, "orient": orient}
+    if n_rest < 0:
+        return record
+    st = setup(element, partner, f_alpha, f_beta, r, x, p_shell=p_shell, p_alpha=p_alpha, p_beta=p_beta)
     sectors, lowest = [], None
     for na, nb in rest_spins(n_rest):
         if verbose:
@@ -206,9 +233,7 @@ def scout_f_count(element: str, partner: str, charge: int, nf: int, r: float, x:
         if lowest is not None and (e - lowest) * HARTREE_EV > SPIN_LADDER_STOP_EV:
             break
         lowest = e if lowest is None else min(lowest, e)
-    return {"element": element, "partner": partner, "charge": charge, "nf": nf, "r": r, "basis": x,
-            "f_alpha": list(f_alpha), "f_beta": list(f_beta), "n_rest": n_rest, "sectors": sectors,
-            "core": F_SERIES[st.series].core}
+    return {**record, "sectors": sectors}
 
 
 def check_charge(element: str, partner: str, cfg: LnXConfig, charge: int) -> None:

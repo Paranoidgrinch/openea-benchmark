@@ -83,6 +83,43 @@ def noble_core(z: int) -> int:
     return max(c for c in NOBLE_GAS_CORES if c <= z)
 
 
+# Partners with an open shell of their own (two open shells, 2026-12-03): transition metals with
+# an open d shell (followed like the metal's f shell from the partner ion [Ar]/[Kr] + d^n) and the
+# f elements (partner ion core + f^n).  Cu Zn Ag Cd (closed d10) are aufbau partners instead.
+OPEN_D_PARTNERS = {"Sc": "3d", "Ti": "3d", "V": "3d", "Cr": "3d", "Mn": "3d", "Fe": "3d", "Co": "3d", "Ni": "3d",
+                   "Y": "4d", "Zr": "4d", "Nb": "4d", "Mo": "4d", "Tc": "4d", "Ru": "4d", "Rh": "4d", "Pd": "4d"}
+
+
+def is_f_element(element: str) -> bool:
+    z = Z.get(element, 0)
+    return 57 <= z <= 71 or 89 <= z <= 103
+
+
+def partner_shell(partner: str) -> str:
+    """Label of the partner's followed open shell ("3d", "4d", "4f", "5f") or "" (none)."""
+    if partner in OPEN_D_PARTNERS:
+        return OPEN_D_PARTNERS[partner]
+    if is_f_element(partner):
+        return F_SERIES[series_of(partner)].f
+    return ""
+
+
+def partner_shell_core(partner: str) -> int:
+    """Electrons below the partner's open shell (its ion keeps them closed): [Ar] / [Kr] for an
+    open-d transition metal, [Xe] / [Rn] for an f element."""
+    if is_f_element(partner):
+        return F_SERIES[series_of(partner)].core
+    return noble_core(atomic_number(partner))
+
+
+def shell_arrangements(l: int, n: int) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+    """Hund high-spin l^n arrangements (alpha m values, beta m values), maximum M_L first."""
+    ms = range(l, -l - 1, -1)
+    if n <= 2 * l + 1:
+        return [(c, ()) for c in itertools.combinations(ms, n)]
+    return [(tuple(ms), c) for c in itertools.combinations(ms, n - 2 * l - 1)]
+
+
 def series_of(element: str) -> str:
     """"Ln" (La-Lu) or "An" (Ac-Lr)."""
     z = Z.get(element, 0)
@@ -105,6 +142,8 @@ def partner_cv_frozen(partner: str) -> int:
     partner keeps its valence frozen core and only the metal's sub-valence shells are added
     (2026-12-02: As, Se, Br had their 3s3p3d correlated in the valence aug-cc-pVTZ)."""
     from ..heavy_elements import valence_core_orbitals
+    if is_f_element(partner):
+        return cv_frozen_orbitals(partner)
     z = atomic_number(partner)
     if not partner_core_basis(partner):
         return valence_core_orbitals(z)
@@ -240,17 +279,28 @@ class LnXConfig:
     d_beta: tuple[int, ...] = ()
     series: str = "Ln"
     rest: tuple = ()
+    p_shell: str = ""            # partner open shell ("3d", "4f", ...), followed from the partner ion
+    p_alpha: tuple = ()
+    p_beta: tuple = ()
 
     @property
     def n_rest(self) -> int:
         return sum(a + b for _, a, b in self.rest)
 
+    @property
+    def n_p(self) -> int:
+        return len(self.p_alpha) + len(self.p_beta)
+
     def rest_signature(self) -> tuple:
         """The rest sector up to the mirror m -> -m: per |m| the (alpha, beta) counts of the
-        blocks +m and -m as an unordered pair."""
+        blocks +m and -m as an unordered pair; with a partner shell also its electron count and
+        the sign of its spin (parallel or antiparallel to the f shell)."""
         occ = {m: (a, b) for m, a, b in self.rest}
-        return tuple((k, tuple(sorted({occ.get(k, (0, 0)), occ.get(-k, (0, 0))} if k else {occ.get(0, (0, 0))})))
-                     for k in sorted({abs(m) for m in occ}))
+        sig = tuple((k, tuple(sorted({occ.get(k, (0, 0)), occ.get(-k, (0, 0))} if k else {occ.get(0, (0, 0))})))
+                    for k in sorted({abs(m) for m in occ}))
+        if self.p_shell:
+            sig += ((self.p_shell, self.n_p, int(np.sign(len(self.p_alpha) - len(self.p_beta)))),)
+        return sig
 
     @property
     def nf(self) -> int:
@@ -267,12 +317,18 @@ class LnXConfig:
     @property
     def m_l(self) -> int:
         return (sum(self.f_alpha) + sum(self.f_beta) + sum(self.d_alpha) + sum(self.d_beta)
-                + sum(m * (a + b) for m, a, b in self.rest))
+                + sum(m * (a + b) for m, a, b in self.rest) + sum(self.p_alpha) + sum(self.p_beta))
+
+    @property
+    def metal_spin(self) -> int:   # 2S of the metal ion's own open shells (f, s, d)
+        return (len(self.f_alpha) - len(self.f_beta) + self.s_alpha - self.s_beta
+                + len(self.d_alpha) - len(self.d_beta))
 
     @property
     def spin(self) -> int:   # 2S
         return (len(self.f_alpha) - len(self.f_beta) + self.s_alpha - self.s_beta
-                + len(self.d_alpha) - len(self.d_beta) + sum(a - b for _, a, b in self.rest))
+                + len(self.d_alpha) - len(self.d_beta) + sum(a - b for _, a, b in self.rest)
+                + len(self.p_alpha) - len(self.p_beta))
 
     def label(self) -> str:
         sh = F_SERIES[self.series]
@@ -281,7 +337,9 @@ class LnXConfig:
         d = (f" {sh.d}{self.nd}[a{','.join(map(str, self.d_alpha))}"
              + (f";b{','.join(map(str, self.d_beta))}" if self.d_beta else "") + "]") if self.nd else ""
         v = (" v[" + " ".join(f"{m}:{a}/{b}" for m, a, b in self.rest) + "]") if self.rest else ""
-        return f + (f" {sh.s}{self.ns}" if self.ns else "") + d + v + f" ML={self.m_l} 2S={self.spin}"
+        pp = (f" X{self.p_shell}{self.n_p}[a{','.join(map(str, self.p_alpha))}"
+              + (f";b{','.join(map(str, self.p_beta))}" if self.p_beta else "") + "]") if self.p_shell else ""
+        return f + (f" {sh.s}{self.ns}" if self.ns else "") + d + pp + v + f" ML={self.m_l} 2S={self.spin}"
 
 
 def f_arrangements(nf: int) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -350,7 +408,7 @@ def molecular_occupation(cfg: LnXConfig, partner: str, element: str | None = Non
             occ.setdefault(m, [0, 0])
             occ[m][0] += a
             occ[m][1] += b
-        for spin, ms in ((0, cfg.f_alpha), (1, cfg.f_beta)):
+        for spin, ms in ((0, cfg.f_alpha), (1, cfg.f_beta), (0, cfg.p_alpha), (1, cfg.p_beta)):
             for m in ms:
                 occ.setdefault(m, [0, 0])[spin] += 1
         return {k: tuple(v) for k, v in occ.items()}
@@ -368,16 +426,17 @@ def ion_charge(element: str, cfg: LnXConfig) -> int:
 
 
 def molecular_charge(element: str, partner: str, cfg: LnXConfig) -> int:
-    if cfg.rest:
+    if cfg.rest or cfg.p_shell:
         zx = atomic_number(partner)
-        return ion_charge(element, cfg) + zx - noble_core(zx) - cfg.n_rest
+        return ion_charge(element, cfg) + zx - noble_core(zx) - cfg.n_rest - cfg.n_p
     return ion_charge(element, cfg) - PARTNER_ACCEPTS[partner]
 
 
-def rest_electrons(element: str, partner: str, charge: int, nf: int) -> int:
-    """Electrons beyond both noble-gas cores and the f shell (``LnXConfig.rest``)."""
+def rest_electrons(element: str, partner: str, charge: int, nf: int, n_p: int = 0) -> int:
+    """Electrons beyond both noble-gas cores, the f shell and the partner's open shell
+    (``LnXConfig.rest``)."""
     zx = atomic_number(partner)
-    return Z[element] - F_SERIES[series_of(element)].core - nf + zx - noble_core(zx) - charge
+    return Z[element] - F_SERIES[series_of(element)].core - nf + zx - noble_core(zx) - n_p - charge
 
 
 def _pyscf_basis(name: str, element: str) -> bool:
@@ -390,20 +449,24 @@ def _pyscf_basis(name: str, element: str) -> bool:
 
 
 def partner_uses_ano(partner: str) -> bool:
-    """ANO-RCC-VnZP (HEAVY_PARTNER_BASIS) beyond Kr and wherever PySCF has no aug-cc-pVnZ (K, Ca)."""
-    return atomic_number(partner) > 36 or not _pyscf_basis("aug-cc-pvdz", partner)
+    """ANO-RCC-VnZP (HEAVY_PARTNER_BASIS) beyond Kr and wherever PySCF has no aug-cc-pVnZ (K, Ca);
+    not for f elements (``partner_basis``)."""
+    return not is_f_element(partner) and (atomic_number(partner) > 36 or not _pyscf_basis("aug-cc-pvdz", partner))
 
 
 def partner_core_basis(partner: str) -> bool:
-    """The partner's core-valence point basis has core-correlating functions (ANO-RCC, or an
-    aug-cc-pwCVTZ in PySCF)."""
-    return partner_uses_ano(partner) or _pyscf_basis("aug-cc-pwcvtz", partner)
+    """The partner's core-valence point basis has core-correlating functions (ANO-RCC, an
+    aug-cc-pwCVTZ in PySCF, or the f element's aug-cc-pwCVnZ-X2C)."""
+    return is_f_element(partner) or partner_uses_ano(partner) or _pyscf_basis("aug-cc-pwcvtz", partner)
 
 
 def partner_basis(partner: str, x: str, cv: bool = False):
     """aug-cc-pV{x}Z (core-valence: aug-cc-pwCV{x}Z where it exists, else the valence set, and
     then ``partner_cv_frozen`` keeps the partner core frozen); ANO-RCC-V{x}ZP shells for both
-    where ``partner_uses_ano``."""
+    where ``partner_uses_ano``; an f-element partner takes the metal's family (``ln_oxide._ln_basis``)."""
+    if is_f_element(partner):
+        from .ln_oxide import _ln_basis
+        return _ln_basis(partner, x, False, cv)
     if partner_uses_ano(partner):
         from ..heavy_elements import resolve_named_basis
         return resolve_named_basis(HEAVY_PARTNER_BASIS.format(x=x.upper()), partner).shells
@@ -419,7 +482,8 @@ def ion_orbitals(element: str, cfg: LnXConfig, ln_basis, cholesky_tol=1e-8):
     from .basis import axial_integrals
     from .scf import atomic_blocks, atomic_occupation, axial_uhf, minao_density
     q = ion_charge(element, cfg)
-    atom = gto.M(atom=f"{element} 0 0 0", basis={element: ln_basis}, charge=q, spin=cfg.spin, verbose=0)
+    # the ion carries only the metal's own open shells: not the rest or the partner shell
+    atom = gto.M(atom=f"{element} 0 0 0", basis={element: ln_basis}, charge=q, spin=cfg.metal_spin, verbose=0)
     ints = axial_integrals(atom, hcore_ao=scf.ROHF(atom).sfx2c1e().get_hcore(), cholesky_tol=cholesky_tol)
     alpha = {3: list(cfg.f_alpha)} if cfg.f_alpha else {}
     beta = {3: list(cfg.f_beta)} if cfg.f_beta else {}
@@ -435,6 +499,56 @@ def ion_orbitals(element: str, cfg: LnXConfig, ln_basis, cholesky_tol=1e-8):
     occ = atomic_occupation(closed, alpha, beta)
     res = axial_uhf(ints, occ, minao_density(atom, ints), block_of_ao=atomic_blocks(atom, ints))
     return atom, res
+
+
+def closed_per_l(n_core_electrons: int) -> dict[int, int]:
+    """Closed shells per l of a noble-gas core ([Ar]: {0: 3, 1: 2}; [Rn]: 6, 5, 3, 1)."""
+    out: dict[int, int] = {}
+    for _, l in NOBLE_CORES[n_core_electrons]:
+        out[l] = out.get(l, 0) + 1
+    return out
+
+
+def partner_ion_orbitals(partner: str, cfg: LnXConfig, basis, cholesky_tol=1e-8):
+    """(l, m)-blocked UHF of the partner ion: its core (``partner_shell_core``) closed plus the
+    configuration's open partner shell (Fe 3d6 -> Fe2+ [Ar]3d6; Tb 4f8 -> Tb3+)."""
+    from pyscf import gto, scf
+    from .basis import axial_integrals
+    from .scf import atomic_blocks, atomic_occupation, axial_uhf, minao_density
+    l = "spdf".index(cfg.p_shell[-1])
+    core = partner_shell_core(partner)
+    q = atomic_number(partner) - core - cfg.n_p
+    atom = gto.M(atom=f"{partner} 0 0 0", basis={partner: basis}, charge=q,
+                 spin=len(cfg.p_alpha) - len(cfg.p_beta), verbose=0)
+    ints = axial_integrals(atom, hcore_ao=scf.ROHF(atom).sfx2c1e().get_hcore(), cholesky_tol=cholesky_tol)
+    alpha = {l: list(cfg.p_alpha)} if cfg.p_alpha else {}
+    beta = {l: list(cfg.p_beta)} if cfg.p_beta else {}
+    occ = atomic_occupation(closed_per_l(core), alpha, beta)
+    res = axial_uhf(ints, occ, minao_density(atom, ints), block_of_ao=atomic_blocks(atom, ints))
+    return atom, res
+
+
+def _merge_references(ints, refs: list[dict], orthonormal: bool) -> dict:
+    """One MOM reference {m: (C_alpha, C_beta)} from those of both atoms (columns side by side);
+    Loewdin-orthonormalized per block and spin where the frozen reference needs it (the two
+    atoms' shells overlap slightly at the bond length)."""
+    from scipy.linalg import sqrtm
+    out = {}
+    for m in sorted({k for r in refs for k in r}):
+        idx = np.flatnonzero(ints.m == m)
+        s_k = ints.ovlp[np.ix_(idx, idx)]
+        pair = []
+        for spin in (0, 1):
+            cols = [r[m][spin] for r in refs if m in r and r[m][spin] is not None and r[m][spin].shape[1]]
+            if not cols:
+                pair.append(np.zeros((len(idx), 0)))
+                continue
+            c = np.hstack(cols)
+            if orthonormal and len(cols) > 1:
+                c = c @ np.real(np.linalg.inv(sqrtm(c.T @ s_k @ c)))
+            pair.append(c)
+        out[m] = tuple(pair)
+    return out
 
 
 def _outer(atom, ion, spin: int, l: int, count: int) -> list[int]:
@@ -457,15 +571,37 @@ def diatomic_scf(element: str, partner: str, cfg: LnXConfig, r: float, x: str = 
                  cv: bool = False, verbose: bool = False):
     """(mol, ints, axial UHF result, ion result) of one Ln-X determinant at bond length r (A),
     started from the free ion embedded (open 4f, 6s and 5d followed) plus the partner's minao."""
+    from .scf import axial_uhf
+    mol, ints, ref, start, ion = embedded_start(element, partner, cfg, r, x, cholesky_tol=cholesky_tol,
+                                                freeze_f=freeze_f, uncontract_ln=uncontract_ln, cv=cv)
+    conv_tol_grad = 1e-7
+    if (cfg.rest or cfg.p_shell) and freeze_f:
+        # aufbau partners, frozen-f retry (TbC f8 at R_cov, 2026-12-02): shift 0.1 oscillates at
+        # grad 5e-3; shift 0.5 reaches an energy stationary to 1e-14 Eh with the commutator stuck
+        # at 4e-7, so the gradient criterion is PySCF's default 1e-5 here
+        level_shift, conv_tol_grad = max(level_shift, RESCUE_LEVEL_SHIFT_FROZEN_F), 1e-5
+    res = axial_uhf(ints, molecular_occupation(cfg, partner, element), start, reference=ref, level_shift=level_shift,
+                    follow="update", max_cycle=max_cycle, diis_space=diis_space, diis_start=diis_start,
+                    freeze_reference=freeze_f, conv_tol_grad=conv_tol_grad, verbose=verbose)
+    return mol, ints, res, ion
+
+
+def embedded_start(element: str, partner: str, cfg: LnXConfig, r: float, x: str = "D", *,
+                   cholesky_tol: float = 1e-8, freeze_f: bool = False, uncontract_ln: bool = False,
+                   cv: bool = False, charge: int | None = None, spin: int | None = None):
+    """(mol, ints, MOM reference, start density, metal ion): the free metal ion embedded (open f,
+    and unless ``freeze_f`` its open s and d, followed), the partner ion embedded with its open
+    shell followed when the configuration has one (``p_shell``), else the partner's minao."""
     from pyscf import gto, scf
     from .basis import axial_integrals
     from .ln_oxide import _ln_basis
-    from .scf import axial_uhf, embed_atomic_orbitals, minao_density
+    from .scf import embed_atomic_orbitals, minao_density
     ln_basis = _ln_basis(element, x, uncontract_ln, cv)
     atom, ion = ion_orbitals(element, cfg, ln_basis, cholesky_tol)
-    mol = gto.M(atom=f"{element} 0 0 0; {partner} 0 0 {r}",
-                basis={element: ln_basis, partner: partner_basis(partner, x, cv)},
-                charge=molecular_charge(element, partner, cfg), spin=cfg.spin, verbose=0, max_memory=400000)
+    x_basis = partner_basis(partner, x, cv)
+    mol = gto.M(atom=f"{element} 0 0 0; {partner} 0 0 {r}", basis={element: ln_basis, partner: x_basis},
+                charge=molecular_charge(element, partner, cfg) if charge is None else charge,
+                spin=cfg.spin if spin is None else spin, verbose=0, max_memory=400000)
     ints = axial_integrals(mol, hcore_ao=scf.UHF(mol).sfx2c1e().get_hcore(), cholesky_tol=cholesky_tol)
     s_index = {spin: set(_outer(atom, ion, spin, 0, (cfg.s_alpha, cfg.s_beta)[spin])) for spin in (0, 1)}
     d_index = {spin: set(_outer(atom, ion, spin, 2, len((cfg.d_alpha, cfg.d_beta)[spin]))) for spin in (0, 1)}
@@ -478,19 +614,18 @@ def diatomic_scf(element: str, partner: str, cfg: LnXConfig, r: float, x: str = 
         return j in f_index[spin] or (not freeze_f and (j in s_index[spin] or j in d_index[spin]))
     dm_ln, ref = embed_atomic_orbitals(mol, ints, 0, atom, ion, follow)
     on_ln = np.arange(mol.nao_nr()) < mol.aoslice_by_atom()[0][3]
-    dm_x = minao_density(mol, ints)
     o = ~on_ln
-    start = (dm_ln[0] + dm_x[0] * np.outer(o, o), dm_ln[1] + dm_x[1] * np.outer(o, o))
-    conv_tol_grad = 1e-7
-    if cfg.rest and freeze_f:
-        # aufbau partners, frozen-f retry (TbC f8 at R_cov, 2026-12-02): shift 0.1 oscillates at
-        # grad 5e-3; shift 0.5 reaches an energy stationary to 1e-14 Eh with the commutator stuck
-        # at 4e-7, so the gradient criterion is PySCF's default 1e-5 here
-        level_shift, conv_tol_grad = max(level_shift, RESCUE_LEVEL_SHIFT_FROZEN_F), 1e-5
-    res = axial_uhf(ints, molecular_occupation(cfg, partner, element), start, reference=ref, level_shift=level_shift,
-                    follow="update", max_cycle=max_cycle, diis_space=diis_space, diis_start=diis_start,
-                    freeze_reference=freeze_f, conv_tol_grad=conv_tol_grad, verbose=verbose)
-    return mol, ints, res, ion
+    if cfg.p_shell:
+        patom, pion = partner_ion_orbitals(partner, cfg, x_basis, cholesky_tol)
+        l = "spdf".index(cfg.p_shell[-1])
+        p_index = {sp: set(_outer(patom, pion, sp, l, len((cfg.p_alpha, cfg.p_beta)[sp]))) for sp in (0, 1)}
+        dm_x, ref_x = embed_atomic_orbitals(mol, ints, 1, patom, pion, lambda sp, j, m, w: j in p_index[sp])
+        ref = _merge_references(ints, [ref, ref_x], orthonormal=freeze_f)
+        start = (dm_ln[0] + dm_x[0], dm_ln[1] + dm_x[1])
+    else:
+        dm_x = minao_density(mol, ints)
+        start = (dm_ln[0] + dm_x[0] * np.outer(o, o), dm_ln[1] + dm_x[1] * np.outer(o, o))
+    return mol, ints, ref, start, ion
 
 
 def diatomic_point(element: str, partner: str, cfg: LnXConfig, r: float, x: str = "D", methods=("ccsd(t)",),
