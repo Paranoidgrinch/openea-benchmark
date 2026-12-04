@@ -508,37 +508,61 @@ CORRELATED_SCAN_R_MIN_ANGSTROM = 1.0
 def bound_screen_distance(element: str, partner: str, cache: Path, fn, ref=None,
                           grid=R_SCAN_ANGSTROM) -> dict:
     """Screen distance of the correlated curve: the frozen-f SCF scan (``screen_distance``) gives
-    the start, then frozen-f CCSD(T)/aDZ points in CORRELATED_SCAN_STEP_ANGSTROM steps around it,
-    extended (two per round) towards the lower edge until the lowest point lies inside, parabola
-    through it and its neighbours.  HF places the minimum of ionic and covalent bonds within a
-    few hundredths of an Angstrom but misses or misplaces it for dispersion- and correlation-bound
-    pairs (noble gases, closed-shell s2 / d10 s2 partners: SCF repulsive or a shallow minimum far
-    out), beyond the reach of the aTZ walk (WALK_MAX_STEPS x WALK_STEP_ANGSTROM).  If no CCSD(T)
-    point converges, the SCF distance stays (status of the SCF scan, ``cc_scan`` recorded).
-    ``weak``: no SCF minimum on the long side or the CCSD(T) one more than WEAK_SHIFT_ANGSTROM
-    away from it; the aTZ walk then steps WALK_STEP_WEAK_ANGSTROM (flat dispersion wells)."""
+    the start r0, then frozen-f CCSD(T)/aDZ points on the lattice r0 + k CORRELATED_SCAN_STEP_ANGSTROM
+    (|k| step at most CORRELATED_SCAN_EXTENSION_ANGSTROM, R >= CORRELATED_SCAN_R_MIN_ANGSTROM):
+    r0 and its two neighbours, then, while the lowest point lies on an edge, one more beyond it at
+    a stride that doubles every round (1, 2, 4, ... lattice steps, expanding bracket: a
+    dissociative or far-out dispersion curve costs a few points instead of one per 0.1 A, TbXe
+    coverage sweep 2026-12-04: CCSD(T) still falling 3.94 -> 5.34 A after 14 points), then, once
+    bracketed, the parabola vertex through the lowest point and its computed neighbours while
+    these are more than one step apart, and finally the lattice neighbours of the lowest point;
+    ``screen_distance`` puts the parabola through it.
+    HF places the minimum of ionic and covalent bonds within a few hundredths of an Angstrom but
+    misses or misplaces it for dispersion- and correlation-bound pairs (noble gases, closed-shell
+    s2 / d10 s2 partners: SCF repulsive or a shallow minimum far out), beyond the reach of the aTZ
+    walk (WALK_MAX_STEPS x WALK_STEP_ANGSTROM).  A curve still falling at the extension limit
+    returns that limit with ``edge`` (dissociative within the screen range).  If no CCSD(T) point
+    converges, the SCF distance stays (status of the SCF scan, ``cc_scan`` recorded).  ``weak``:
+    no SCF minimum on the long side or the CCSD(T) one more than WEAK_SHIFT_ANGSTROM away from it;
+    the aTZ walk then steps WALK_STEP_WEAK_ANGSTROM (flat dispersion wells)."""
     scf = screen_distance(element, partner, cache, fn, ref=ref, grid=grid)
     if scf["status"] == "SCAN_FAILED":
         return scf
     step = CORRELATED_SCAN_STEP_ANGSTROM
     r0 = scf["r_screen"]
-    lo, hi = max(r0 - CORRELATED_SCAN_EXTENSION_ANGSTROM, CORRELATED_SCAN_R_MIN_ANGSTROM), \
-        r0 + CORRELATED_SCAN_EXTENSION_ANGSTROM
-    rs = {round(r0 + k * step, 4) for k in (-1, 0, 1)}
+    k_lo = int(np.ceil((max(r0 - CORRELATED_SCAN_EXTENSION_ANGSTROM, CORRELATED_SCAN_R_MIN_ANGSTROM) - r0) / step - 1e-9))
+    k_hi = int(round(CORRELATED_SCAN_EXTENSION_ANGSTROM / step))
+
+    def r_of(k):
+        return round(r0 + k * step, 4)
+    ks = {-1, 0, 1}
+    stride = 1
     while True:
-        cc = screen_distance(element, partner, cache, fn, ref=ref, grid=tuple(sorted(rs)), methods=("ccsd(t)",))
+        cc = screen_distance(element, partner, cache, fn, ref=ref, grid=tuple(r_of(k) for k in sorted(ks)),
+                             methods=("ccsd(t)",))
         if cc["status"] == "SCAN_FAILED":
             return {**scf, "cc_scan": cc}
-        edge = cc.get("edge")
         weak = scf.get("edge") == "outer" or abs(cc["r_screen"] - r0) > WEAK_SHIFT_ANGSTROM
-        if edge is None:
-            return {**cc, "scf_scan": scf, "weak": weak}
-        new = ({round(min(rs) - k * step, 4) for k in (1, 2)} if edge == "inner"
-               else {round(max(rs) + k * step, 4) for k in (1, 2)})
-        new = {r for r in new if lo - 1e-9 <= r <= hi + 1e-9}
+        pts = {int(round((float(r) - r0) / step)): e for r, e in cc["points"].items()}
+        done = sorted(pts)
+        i = min(range(len(done)), key=lambda j: pts[done[j]])
+        k_min = done[i]
+        edge = cc.get("edge")
+        new: set = set()
+        if edge is not None:
+            new = {min(max(k_min + (stride if edge == "outer" else -stride), k_lo), k_hi)} - ks
+            stride *= 2
+        elif done[i + 1] - done[i - 1] > 2:
+            left, right = done[i - 1], done[i + 1]
+            c = np.polyfit(np.array([left, k_min, right], dtype=float), [pts[k] for k in (left, k_min, right)], 2)
+            if c[0] > 0:
+                new = {int(round(min(max(-c[1] / (2 * c[0]), left + 1), right - 1)))} - ks
+        if edge is None and not new:
+            new = {k_min - 1, k_min + 1}
+        new = {k for k in new if k_lo <= k <= k_hi} - ks
         if not new:
-            return {**cc, "scf_scan": scf, "weak": weak}
-        rs |= new
+            return {**cc, "scf_scan": scf, "weak": weak, "cc_points": len(done)}
+        ks |= new
 
 
 def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O",

@@ -1,6 +1,8 @@
 """Route B (lanthanide monoxides, axial determinants) with a fake point function."""
 import json
 
+import math
+
 import pytest
 
 from openea_benchmark import ln_oxide_route as rb
@@ -584,6 +586,70 @@ def test_correlated_screen_scan_descends_from_a_misplaced_scf_minimum(tmp_path):
     scan = rb.bound_screen_distance("Tb", "Zn", tmp_path, fn, ref=ref, grid=grid)
     assert scan["scf_scan"]["status"] == "SCANNED" and scan["scf_scan"]["r_screen"] == pytest.approx(3.90, abs=0.021)
     assert scan["status"] == "SCANNED" and scan["r_screen"] == pytest.approx(3.30, abs=0.021) and scan["weak"]
+
+
+def _curve_fn(total_of_r, calls):
+    """Fake points: SCF repulsive everywhere, CCSD(T) total energy ``total_of_r``; CC radii logged."""
+    def fn(spec):
+        rec = {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "status": "COMPLETED",
+               "scf_converged": True, "f_purity": {"a3": 1.0}, "scf_model": "frozen_f"}
+        e_scf = -100.0 + 0.05 * math.exp(-2.0 * (spec.r - 3.0))
+        if spec.methods:
+            calls.append(spec.r)
+        return {**rec, "e_scf": e_scf,
+                "correlation": {"ccsd(t)": total_of_r(spec.r) - e_scf} if spec.methods else {}}
+    return fn
+
+
+def test_correlated_descent_brackets_a_far_dispersion_minimum_with_a_doubling_stride(tmp_path):
+    """TbXe-like (coverage sweep 2026-12-04): SCF minimum at the outer scan edge (4.04 A), the
+    CCSD(T) well 2 A further out; the stride doubles while the lowest point is on the edge, then
+    the parabola vertex and the lattice neighbours refine it (old 0.1 A descent: 24 CC points, now 11)."""
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    calls: list = []
+    fn = _curve_fn(lambda r: -100.5 + 0.004 * (r - 6.10) ** 2, calls)
+    ref = LnXConfig((3, 2, 1, 0, -1, -2, -3), (3, 2), rest=((0, 1, 1),))
+    grid = tuple(round(3.34 + 0.1 * i, 2) for i in range(-7, 8))
+    scan = rb.bound_screen_distance("Tb", "Xe", tmp_path, fn, ref=ref, grid=grid)
+    assert scan["scf_scan"]["r_screen"] == pytest.approx(4.04) and scan["scf_scan"]["edge"] == "outer"
+    assert scan["status"] == "SCANNED" and scan["r_screen"] == pytest.approx(6.10, abs=0.021) and scan["weak"]
+    assert {"6.04", "6.14"} <= set(scan["points"]) and len(set(calls)) == scan["cc_points"] <= 11
+    assert all(abs((r - 4.04) / 0.1 - round((r - 4.04) / 0.1)) < 1e-6 for r in calls)    # one lattice: cache reuse
+
+
+def test_correlated_descent_of_a_dissociative_curve_stops_at_the_extension_limit(tmp_path):
+    """CCSD(T) falling over the whole range (no bound complex within the screen range): the
+    doubling stride reaches r0 + CORRELATED_SCAN_EXTENSION_ANGSTROM in a few rounds; reported
+    with the edge, never past the limit."""
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    calls: list = []
+    fn = _curve_fn(lambda r: -100.5 + 0.2 * math.exp(-1.5 * (r - 3.0)), calls)
+    ref = LnXConfig((3, 2, 1, 0, -1, -2, -3), (3, 2), rest=((0, 1, 1),))
+    grid = tuple(round(3.34 + 0.1 * i, 2) for i in range(-7, 8))
+    scan = rb.bound_screen_distance("Tb", "Xe", tmp_path, fn, ref=ref, grid=grid)
+    limit = 4.04 + rb.CORRELATED_SCAN_EXTENSION_ANGSTROM
+    assert scan["status"] == "MINIMUM_AT_SCAN_EDGE" and scan["edge"] == "outer" and scan["energy"] == "ccsd(t)"
+    assert scan["r_screen"] == pytest.approx(limit) and max(calls) == pytest.approx(limit)
+    assert len(set(calls)) <= 8 and scan["weak"]
+
+
+def test_correlated_descent_inward_respects_the_minimum_distance(tmp_path):
+    """Inner edge: the stride doubles towards short R but never below CORRELATED_SCAN_R_MIN_ANGSTROM;
+    every point stays on the lattice of the SCF start."""
+    calls: list = []
+
+    def fn(spec):
+        rec = {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "status": "COMPLETED",
+               "scf_converged": True, "f_purity": {"a3": 1.0}, "scf_model": "frozen_f"}
+        e_scf = -100.0 + 0.002 * (spec.r - 2.30) ** 2
+        if spec.methods:
+            calls.append(spec.r)
+        return {**rec, "e_scf": e_scf,
+                "correlation": {"ccsd(t)": -100.5 - 0.1 * (2.30 - spec.r) - e_scf} if spec.methods else {}}
+    scan = rb.bound_screen_distance("Tb", "O", tmp_path, fn)
+    assert scan["edge"] == "inner" and min(calls) >= rb.CORRELATED_SCAN_R_MIN_ANGSTROM - 1e-9
+    assert scan["r_screen"] == pytest.approx(min(calls), abs=0.011) and min(calls) < 1.11
+    assert all(abs((r - 2.30) / 0.1 - round((r - 2.30) / 0.1)) < 1e-6 for r in calls)
 
 
 def test_point_exception_is_recorded_not_cached_and_not_raised(tmp_path, monkeypatch):
