@@ -911,18 +911,39 @@ def _run_stage3_point_pyscf_body(
     mycc.max_memory = settings.max_memory_mb
     mycc.diis_space = CCSD_DIIS_SPACE
 
-    # Reuse the same transformed integrals for CCSD and (T).
-    eris = _ccsd_eris_within_memory(mycc)
-    ecorr, t1, t2 = mycc.kernel(eris=eris)
-    ccsd_converged = bool(mycc.converged)
-    ccsd_total = float(mycc.e_tot) if mycc.e_tot is not None else None
+    want_triples = bool(settings.run_ccsd_t and "CCSD(T)" in request.methods)
+    symcc_result = _symcc_point(cc_mf, mycc, settings, want_triples)
+    if symcc_result is not None:
+        # same reference, frozen core and Fock matrix on irrep blocks (``symcc_engine``)
+        from ..symcc_engine import ENGINE_LABEL
+        ecorr = symcc_result.correlation
+        ccsd_converged = symcc_result.converged
+        ccsd_total = float(cc_mf.e_tot) + ecorr
+        if cc_reference == "RHF":      # spatial amplitudes, PySCF's RCCSD diagnostics
+            from types import SimpleNamespace
 
-    t1_diagnostic, t1_definition, d1_diagnostic, max_t2 = _amplitude_diagnostics(mycc, t1, t2)
+            from pyscf.cc import ccsd as _rccsd
+            t1, t2 = symcc_result.t1[0], symcc_result.t2[1]
+            diag_cc = SimpleNamespace(get_t1_diagnostic=_rccsd.get_t1_diagnostic,
+                                      get_d1_diagnostic=_rccsd.get_d1_diagnostic)
+        else:
+            t1, t2, diag_cc = symcc_result.t1, symcc_result.t2, None
+        cc_class = ENGINE_LABEL
+    else:
+        # Reuse the same transformed integrals for CCSD and (T).
+        eris = _ccsd_eris_within_memory(mycc)
+        ecorr, t1, t2 = mycc.kernel(eris=eris)
+        ccsd_converged = bool(mycc.converged)
+        ccsd_total = float(mycc.e_tot) if mycc.e_tot is not None else None
+        diag_cc = mycc
+        cc_class = type(mycc).__name__
+
+    t1_diagnostic, t1_definition, d1_diagnostic, max_t2 = _amplitude_diagnostics(diag_cc, t1, t2)
 
     common.update(
         cc_reference=cc_reference,
         semicanonicalization=semicanonicalization,
-        cc_class=type(mycc).__name__,
+        cc_class=cc_class,
         ccsd_converged=ccsd_converged,
         ccsd_correlation_hartree=float(ecorr),
         ccsd_total_hartree=ccsd_total,
@@ -937,8 +958,9 @@ def _run_stage3_point_pyscf_body(
 
     triples = None
     ccsd_t_total = None
-    if settings.run_ccsd_t and "CCSD(T)" in request.methods:
-        triples = float(mycc.ccsd_t(t1=t1, t2=t2, eris=eris))
+    if want_triples:
+        triples = (symcc_result.triples if symcc_result is not None
+                   else float(mycc.ccsd_t(t1=t1, t2=t2, eris=eris)))
         if ccsd_total is not None:
             ccsd_t_total = ccsd_total + triples
 
@@ -947,6 +969,27 @@ def _run_stage3_point_pyscf_body(
         ccsd_t_total_hartree=ccsd_t_total,
     )
     return _empty_result(request, PointExecutionStatus.COMPLETED, **common)
+
+
+def _symcc_point(cc_mf: Any, mycc: Any, settings: "Stage3ExecutionSettings", want_triples: bool):
+    """CCSD(T) on irrep blocks when OPENEA_CC_ENGINE=SYMCC (``symcc_engine``), else None (the
+    PySCF path runs).  Also None when the reference orbitals carry no clean irrep label
+    (symmetry broken by the SCF): the PySCF path then runs as before."""
+    import numpy as np
+
+    from ..symcc_engine import cc_engine, symcc_ccsd_t
+    if cc_engine() != "SYMCC":
+        return None
+    frozen = mycc.frozen or 0
+    if not isinstance(frozen, (int, np.integer)):
+        return None                    # explicit orbital lists are a PySCF-only feature here
+    try:
+        return symcc_ccsd_t(cc_mf, int(frozen), conv=settings.cc_conv_tol, max_cycle=settings.cc_max_cycle,
+                            diis_size=CCSD_DIIS_SPACE, with_t=want_triples)
+    except ValueError as exc:          # label_orb_symm: orbital not symmetry adapted
+        if "symmetry" not in str(exc).lower() and "irrep" not in str(exc).lower():
+            raise
+        return None
 
 
 def _valence_core_orbitals(z: int) -> int | None:
@@ -1012,6 +1055,9 @@ POINT_MEMORY_HEADROOM_SHARE = 0.5
 POINT_MEMORY_ADAPTIVE_ENV = "OPENEA_POINT_MEMORY_ADAPTIVE"
 
 
+GROUP_ORDER = {"D2h": 8, "C2v": 4, "C2h": 4, "D2": 4, "Cs": 2, "Ci": 2, "C2": 2, "C1": 1}
+
+
 def point_memory_cap_mb() -> int:
     import os
     return int(os.environ.get(POINT_MEMORY_CAP_ENV, DEFAULT_POINT_MEMORY_CAP_MB))
@@ -1046,7 +1092,12 @@ def point_memory_budget_mb(request: "Stage3ExecutionRequest", settings: "Stage3E
     except Exception:  # noqa: BLE001 - the point itself reports the problem
         return limit
     ncorr = max(mol.nelec) - (valence_frozen_core_orbitals(mol) if settings.frozen_core else 0)
-    need = cc_point_memory_need_mb(mol.nao_nr(), ncorr, request.spin_2s > 0 or request.scf_reference != "RHF")
+    from ..symcc_engine import cc_engine, symcc_point_memory_mb
+    if cc_engine() == "SYMCC":       # irrep-blocked CC: 1/4 (C2v) or 1/8 (D2h) of the dense arrays
+        need = symcc_point_memory_mb(mol.nao_nr(), ncorr, GROUP_ORDER.get(str(request.point_group), 1)) \
+            + POINT_MEMORY_FLOOR_MB
+    else:
+        need = cc_point_memory_need_mb(mol.nao_nr(), ncorr, request.spin_2s > 0 or request.scf_reference != "RHF")
     budget = int(min(limit, max(POINT_MEMORY_FLOOR_MB, need)))
     raised = int(min(int(settings.max_memory_mb), need))
     if raised > budget and os.environ.get(POINT_MEMORY_ADAPTIVE_ENV, "1") != "0":
