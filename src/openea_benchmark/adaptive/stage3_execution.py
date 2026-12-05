@@ -916,7 +916,7 @@ def _run_stage3_point_pyscf_body(
     mycc.diis_space = CCSD_DIIS_SPACE
 
     want_triples = bool(settings.run_ccsd_t and "CCSD(T)" in request.methods)
-    symcc_result = _symcc_point(cc_mf, mycc, settings, want_triples)
+    symcc_result = _symcc_point(cc_mf, mycc, settings, want_triples, release_eri=(mf, cc_mf))
     if symcc_result is not None:
         # same reference, frozen core and Fock matrix on irrep blocks (``symcc_engine``)
         from ..symcc_engine import ENGINE_LABEL
@@ -982,7 +982,8 @@ def _run_stage3_point_pyscf_body(
     return _empty_result(request, PointExecutionStatus.COMPLETED, **common)
 
 
-def _symcc_point(cc_mf: Any, mycc: Any, settings: "Stage3ExecutionSettings", want_triples: bool):
+def _symcc_point(cc_mf: Any, mycc: Any, settings: "Stage3ExecutionSettings", want_triples: bool,
+                 release_eri: tuple = ()):
     """CCSD(T) on irrep blocks when OPENEA_CC_ENGINE=SYMCC (``symcc_engine``), else None (the
     PySCF path runs).  Also None when the reference orbitals carry no clean irrep label
     (symmetry broken by the SCF): the PySCF path then runs as before."""
@@ -996,7 +997,7 @@ def _symcc_point(cc_mf: Any, mycc: Any, settings: "Stage3ExecutionSettings", wan
         return None                    # explicit orbital lists are a PySCF-only feature here
     try:
         return symcc_ccsd_t(cc_mf, int(frozen), conv=settings.cc_conv_tol, max_cycle=settings.cc_max_cycle,
-                            diis_size=CCSD_DIIS_SPACE, with_t=want_triples)
+                            diis_size=CCSD_DIIS_SPACE, with_t=want_triples, release_eri=release_eri)
     except ValueError as exc:          # label_orb_symm: orbital not symmetry adapted
         if "symmetry" not in str(exc).lower() and "irrep" not in str(exc).lower():
             raise
