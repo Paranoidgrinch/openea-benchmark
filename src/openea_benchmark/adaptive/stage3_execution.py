@@ -917,6 +917,12 @@ def _run_stage3_point_pyscf_body(
 
     want_triples = bool(settings.run_ccsd_t and "CCSD(T)" in request.methods)
     symcc_result = _symcc_point(cc_mf, mycc, settings, want_triples, release_eri=(mf, cc_mf))
+    if symcc_result is not None and not symcc_result.converged:
+        # symcc's Jacobi + DIIS did not converge: the PySCF solver runs instead (no shifted retry:
+        # it found a spurious root for verify_v1 NiO, see symcc_engine)
+        warnings.append(SYMCC_FALLBACK_WARNING)
+        common.update(reference_warnings=tuple(warnings))
+        symcc_result = None
     if symcc_result is not None:
         # same reference, frozen core and Fock matrix on irrep blocks (``symcc_engine``)
         from ..symcc_engine import ENGINE_LABEL
@@ -982,6 +988,9 @@ def _run_stage3_point_pyscf_body(
     return _empty_result(request, PointExecutionStatus.COMPLETED, **common)
 
 
+SYMCC_FALLBACK_WARNING = "SYMCC_CCSD_NOT_CONVERGED_PYSCF_SOLVER_USED"
+
+
 def _symcc_point(cc_mf: Any, mycc: Any, settings: "Stage3ExecutionSettings", want_triples: bool,
                  release_eri: tuple = ()):
     """CCSD(T) on irrep blocks when OPENEA_CC_ENGINE=SYMCC (``symcc_engine``), else None (the
@@ -995,13 +1004,20 @@ def _symcc_point(cc_mf: Any, mycc: Any, settings: "Stage3ExecutionSettings", wan
     frozen = mycc.frozen or 0
     if not isinstance(frozen, (int, np.integer)):
         return None                    # explicit orbital lists are a PySCF-only feature here
+    had_eri = [obj for obj in release_eri if getattr(obj, "_eri", None) is not None]
     try:
-        return symcc_ccsd_t(cc_mf, int(frozen), conv=settings.cc_conv_tol, max_cycle=settings.cc_max_cycle,
-                            diis_size=CCSD_DIIS_SPACE, with_t=want_triples, release_eri=release_eri)
+        result = symcc_ccsd_t(cc_mf, int(frozen), conv=settings.cc_conv_tol, max_cycle=settings.cc_max_cycle,
+                              diis_size=CCSD_DIIS_SPACE, with_t=want_triples, release_eri=release_eri)
     except ValueError as exc:          # label_orb_symm: orbital not symmetry adapted
         if "symmetry" not in str(exc).lower() and "irrep" not in str(exc).lower():
             raise
-        return None
+        result = None
+    if (result is None or not result.converged) and had_eri and getattr(had_eri[0], "_eri", None) is None:
+        # the PySCF solver takes over: its blockwise integrals need the SCF's in-core AO integrals back
+        eri = had_eri[0].mol.intor("int2e", aosym="s8")
+        for obj in had_eri:
+            obj._eri = eri
+    return result
 
 
 def _valence_core_orbitals(z: int) -> int | None:

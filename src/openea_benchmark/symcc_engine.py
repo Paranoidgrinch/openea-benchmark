@@ -54,6 +54,7 @@ class SymccResult:
     t1: tuple            # (t1a, t1b), PySCF layout (occ, vir)
     t2: tuple            # (t2aa, t2ab, t2bb), PySCF layout (occ, occ, vir, vir)
     nvec: int
+    retried_with_shift: bool = False
 
 
 class _Spin(SimpleNamespace):
@@ -245,17 +246,41 @@ def symcc_ccsd_t(mf: Any, nfrozen: int, *, conv: float = 1.0e-8, max_cycle: int 
         H = blocked_hamiltonian(spins, ints)
         ints.drop_cache()              # the contiguous Cholesky slices: (T) rebuilds the few it needs
     with phase("ccsd"):
-        r = solve(H, "ccsd", conv=conv, max_iter=max_cycle, diis_size=diis_size)
+        # No shifted retry here: on verify_v1 NiO 3Sigma- def2-TZVPPD plain Jacobi + DIIS diverged
+        # and the retry with Route B's denominator shift (0.3 Eh, DIIS 12) converged to another
+        # root of the CC equations (E_CCSD 0.117 Eh lower, (T) 0.68 Eh higher, T1 +0.14 against
+        # PySCF on the same SCF).  A failed symcc CCSD goes to the PySCF solver instead
+        # (stage3_execution: SYMCC_FALLBACK_WARNING).
+        r = _solve_guarded(solve, H, conv, max_cycle, diis_size, 0.0)
+        retried = False
     del H
     T = r["amplitudes"]
     triples = None
+    if T is None:
+        return SymccResult(float("nan"), None, False, int(r["iterations"]), (), (), nvec, retried)
     if with_t and r["converged"]:
         with phase("triples"):
             triples = triples_correction(T, spins, ints, float(r["correlation"]))
     ints.drop_cache()
     t1 = tuple(np.asarray(getattr(T, k).to_dense()).T for k in ("a", "b"))
     t2 = tuple(np.asarray(getattr(T, k).to_dense()).transpose(2, 3, 0, 1) for k in ("aa", "ab", "bb"))
-    return SymccResult(float(r["correlation"]), triples, bool(r["converged"]), int(r["iterations"]), t1, t2, nvec)
+    return SymccResult(float(r["correlation"]), triples, bool(r["converged"]), int(r["iterations"]), t1, t2, nvec,
+                       retried)
+
+
+def _solve_guarded(solve, H, conv, max_iter, diis_size, shift) -> dict:
+    """symcc's solve; a numerical breakdown of a diverging iteration (singular DIIS matrix,
+    overflow) counts as not converged instead of raising."""
+    import warnings
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            r = solve(H, "ccsd", conv=conv, max_iter=max_iter, diis_size=diis_size, shift=shift)
+    except (np.linalg.LinAlgError, FloatingPointError, ValueError, OverflowError):
+        return {"correlation": float("nan"), "converged": False, "iterations": max_iter, "amplitudes": None}
+    if not np.isfinite(r["correlation"]):
+        r["converged"] = False
+    return r
 
 
 def symcc_point_memory_mb(nao: int, ncorr_occ: int, group_order: int, nvec_per_ao: float = 11.0) -> float:

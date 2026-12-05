@@ -154,3 +154,35 @@ def test_memory_budget_follows_the_engine(monkeypatch):
     monkeypatch.setenv("OPENEA_CC_ENGINE", "SYMCC")
     blocked = ex.point_memory_budget_mb(req, settings)
     assert blocked < 0.8 * dense and 0.95 * 9660 < blocked < 1.5 * 9660 and 0.8 * 17100 < dense < 1.6 * 17100
+
+
+def test_symcc_failure_falls_back_to_the_pyscf_solver(tmp_path, monkeypatch):
+    """A symcc CCSD that does not converge (verify_v1 NiO 3Sigma- def2-TZVPPD diverged; a shifted
+    retry found a spurious root) hands the point to the PySCF solver at once: same energies as
+    the PySCF engine, a warning in the record, the SCF's AO integrals rebuilt for PySCF's
+    blockwise path."""
+    sys.path.insert(0, str(Path(__file__).parent))
+    from test_reference_branches_v1 import request as base
+    from test_scf_rescue_v1 import PI, _oh_seed
+    import openea_benchmark.adaptive.stage3_execution as ex
+    import openea_benchmark.symcc_engine as se
+    chk = _oh_seed(tmp_path, PI, "pi")
+    req = replace(base(0, 0.97, job="X"), atoms=("O", "H"), system="OH", charge=0, spin_2s=1, scf_reference="ROHF",
+                  basis="aug-cc-pvdz", basis_by_element=None, point_group="C2v",
+                  irrep_nelec={k: list(v) for k, v in PI.items()}, source_checkpoint_path=chk,
+                  reference_branch=ex.SEED_CONTINUOUS_BRANCH)
+    settings = ex.Stage3ExecutionSettings(frozen_core=True, checkpoint_project=True, verbose=0, cc_conv_tol=1e-9)
+    monkeypatch.setenv("OPENEA_CC_ENGINE", "PYSCF")
+    ref = ex._run_stage3_point_pyscf_body(req, settings)
+    calls = []
+
+    def diverging(solve, H, conv, max_iter, diis_size, shift):
+        calls.append(shift)
+        return {"correlation": float("nan"), "converged": False, "iterations": max_iter, "amplitudes": None}
+    monkeypatch.setattr(se, "_solve_guarded", diverging)
+    monkeypatch.setenv("OPENEA_CC_ENGINE", "SYMCC")
+    res = ex._run_stage3_point_pyscf_body(req, settings)
+    assert calls == [0.0]
+    assert res.status is ex.PointExecutionStatus.COMPLETED and res.cc_class != se.ENGINE_LABEL
+    assert ex.SYMCC_FALLBACK_WARNING in res.reference_warnings
+    assert res.ccsd_t_total_hartree == pytest.approx(ref.ccsd_t_total_hartree, abs=1e-9)
