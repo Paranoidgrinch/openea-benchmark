@@ -298,10 +298,26 @@ def _compute_point(spec: PointSpec) -> dict:
     return rec
 
 
+def accepted(rec: dict) -> dict:
+    """The CC acceptance rule applied to a point record, cached ones included: a CC solution with
+    max |t1| above axial.cc.MAX_T1_ACCEPTED counts as not converged (records cached before the
+    rule: UO 2026-12-05, spurious roots of the shifted retry with max |t1| up to 1.76).  The
+    record on disk stays as it is."""
+    from .axial.cc import MAX_T1_ACCEPTED
+    if rec.get("status") != "COMPLETED":
+        return rec
+    worst = max((float(v.get("max_t1")) for v in (rec.get("cc_diagnostics") or {}).values()
+                 if isinstance(v, dict) and v.get("max_t1") is not None), default=0.0)
+    if worst > MAX_T1_ACCEPTED:
+        return {**rec, "status": "CC_NOT_CONVERGED",
+                "cc_status": f"REJECTED: max |t1| {worst:.2f} > {MAX_T1_ACCEPTED} (not the root of the reference)"}
+    return rec
+
+
 def cached_point(spec: PointSpec, cache: Path, fn: Callable[[PointSpec], dict] = compute_point) -> dict:
     path = Path(cache) / f"{spec.key()}.json"
     if path.is_file():
-        return json.loads(path.read_text())
+        return accepted(json.loads(path.read_text()))
     from .point_timing import timed_point
     with timed_point(Path(cache).parent if fn is compute_point else None, stage="route_b", request_id=spec.key(),
                      basis=spec.basis, method="+".join(spec.methods) or "so", cv=spec.cv,

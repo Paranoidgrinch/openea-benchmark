@@ -756,3 +756,21 @@ def test_unconverged_configuration_cleared_only_by_far_converged_siblings():
     assert blocking == [with_d.label(), lone.label()]
     blocking, cleared = rb.unconverged_by_siblings([other], [(ground, s0), (hund, s0 + near)], s0)
     assert blocking == [other.label()] and not cleared
+
+
+def test_cached_point_with_large_singles_is_read_as_not_converged(tmp_path):
+    """Records cached before the max |t1| rule (UO 2026-12-05: spurious roots with max |t1|
+    0.68-1.76 stored as COMPLETED) are read as CC_NOT_CONVERGED; the file stays unchanged."""
+    from openea_benchmark.axial.cc import MAX_T1_ACCEPTED
+    spec = rb.PointSpec("U", {"f_alpha": [3, 2, 1, -1]}, 1.9, "D")
+    path = tmp_path / f"{spec.key()}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bad = {"status": "COMPLETED", "e_scf": -1.0, "correlation": {"ccsd(t)": -0.5},
+           "cc_diagnostics": {"ccsd": {"max_t1": 1.763}}}
+    path.write_text(json.dumps(bad))
+    rec = rb.cached_point(spec, tmp_path, lambda s: pytest.fail("cached point recomputed"))
+    assert rec["status"] == "CC_NOT_CONVERGED" and "max |t1| 1.76" in rec["cc_status"]
+    assert json.loads(path.read_text())["status"] == "COMPLETED"
+    good = {**bad, "cc_diagnostics": {"ccsd": {"max_t1": 0.5 * MAX_T1_ACCEPTED}}}
+    path.write_text(json.dumps(good))
+    assert rb.cached_point(spec, tmp_path, lambda s: pytest.fail("recomputed"))["status"] == "COMPLETED"
