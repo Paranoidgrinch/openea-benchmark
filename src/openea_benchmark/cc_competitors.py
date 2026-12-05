@@ -271,7 +271,11 @@ def cc_block_task(references: Mapping[str, Any], cc_policy: CCCompetitorPolicy, 
             flip = (None if two_s / 2.0 > cc_policy.max_spin_flip_s
                     or (cc_policy.spin_flip_only_without_stage3_state and own is not None) else
                     {"two_s": two_s + 2, "irrep_nelec": references.get("lowest", {}).get(f"{charge}:{two_s + 2}")})
-        roots = block_roots(tuple(atoms), charge, mult, irrep, r, cc_policy, keep, flip)
+        from .point_timing import timed_point
+        with timed_point(cache.parent, stage="cc_competitors", request_id=cache.stem, basis=cc_policy.basis,
+                         charge=charge, spin_2s=two_s, method="CCSD/EOM-CCSD") as timing:
+            roots = block_roots(tuple(atoms), charge, mult, irrep, r, cc_policy, keep, flip)
+            timing["status"] = "COMPLETED" if roots else "NO_ROOTS"
         if not roots:
             raise RuntimeError("no CC state in this block")
         if selected is not None:

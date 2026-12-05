@@ -773,15 +773,17 @@ def _run_stage3_point_pyscf_body(
     # point; a second-order minimizer would leave it for the lower branch
     # (AlO X2Sigma+ refS beyond 1.69 A: SOSCF landed 14 mEh lower, on refF).
     # Such a point stays SCF_NOT_CONVERGED: the branch has ended there.
-    projected_start = settings.scf_start == "PROJECTED_SOSCF"
-    if projected_start:
-        _projected_soscf(mf, mol, request.source_checkpoint_path, settings)
-        scf_rescued = False
-    else:
-        scf_rescued = _scf_kernel_with_rescue(mf, dm0, settings, allow_rescue=not seed_branch)
-    shift_rescue = None
-    if seed_branch and not projected_start and not mf.converged:
-        shift_rescue = _seed_branch_level_shift_rescue(mf, mol, dm0, request.source_checkpoint_path)
+    from ..point_timing import phase
+    with phase("scf"):
+        projected_start = settings.scf_start == "PROJECTED_SOSCF"
+        if projected_start:
+            _projected_soscf(mf, mol, request.source_checkpoint_path, settings)
+            scf_rescued = False
+        else:
+            scf_rescued = _scf_kernel_with_rescue(mf, dm0, settings, allow_rescue=not seed_branch)
+        shift_rescue = None
+        if seed_branch and not projected_start and not mf.converged:
+            shift_rescue = _seed_branch_level_shift_rescue(mf, mol, dm0, request.source_checkpoint_path)
     start_energy = float(mf.e_tot) if mf.e_tot is not None else None
 
     # D02: optionally follow internal instabilities within the same reference
@@ -790,22 +792,23 @@ def _run_stage3_point_pyscf_body(
     following_steps = 0
     internal_stable: bool | None = None
     max_following = 0 if seed_branch else settings.stability_following_max_steps
-    if mf.converged or max_following > 0:
-        mo_i, _, stable_i, _ = mf.stability(internal=True, external=False, return_status=True)
-        internal_stable = bool(stable_i)
-        while (
-            following_steps < max_following
-            and not (internal_stable and mf.converged)
-        ):
-            # Each following step gets the same rescue: plain DIIS from the
-            # rotated orbitals can wander off in diffuse bases (NO- 3Sigma-
-            # def2-QZVPPD ended 40 mEh above the stable solution).
-            scf_rescued = _scf_kernel_with_rescue(
-                mf, mf.make_rdm1(mo_i, mf.mo_occ), settings
-            ) or scf_rescued
-            following_steps += 1
+    with phase("stability"):
+        if mf.converged or max_following > 0:
             mo_i, _, stable_i, _ = mf.stability(internal=True, external=False, return_status=True)
             internal_stable = bool(stable_i)
+            while (
+                following_steps < max_following
+                and not (internal_stable and mf.converged)
+            ):
+                # Each following step gets the same rescue: plain DIIS from the
+                # rotated orbitals can wander off in diffuse bases (NO- 3Sigma-
+                # def2-QZVPPD ended 40 mEh above the stable solution).
+                scf_rescued = _scf_kernel_with_rescue(
+                    mf, mf.make_rdm1(mo_i, mf.mo_occ), settings
+                ) or scf_rescued
+                following_steps += 1
+                mo_i, _, stable_i, _ = mf.stability(internal=True, external=False, return_status=True)
+                internal_stable = bool(stable_i)
 
     try:
         s2, multiplicity = mf.spin_square()
@@ -853,7 +856,8 @@ def _run_stage3_point_pyscf_body(
     external_stable = None
     mo_e = None
     if external_available:
-        _, mo_e, _, stable_e = mf.stability(internal=False, external=True, return_status=True)
+        with phase("stability"):
+            _, mo_e, _, stable_e = mf.stability(internal=False, external=True, return_status=True)
         external_stable = bool(stable_e)
 
     common.update(
@@ -930,9 +934,12 @@ def _run_stage3_point_pyscf_body(
             t1, t2, diag_cc = symcc_result.t1, symcc_result.t2, None
         cc_class = ENGINE_LABEL
     else:
+        from ..point_timing import phase
         # Reuse the same transformed integrals for CCSD and (T).
-        eris = _ccsd_eris_within_memory(mycc)
-        ecorr, t1, t2 = mycc.kernel(eris=eris)
+        with phase("cc_integrals"):
+            eris = _ccsd_eris_within_memory(mycc)
+        with phase("ccsd"):
+            ecorr, t1, t2 = mycc.kernel(eris=eris)
         ccsd_converged = bool(mycc.converged)
         ccsd_total = float(mycc.e_tot) if mycc.e_tot is not None else None
         diag_cc = mycc
@@ -959,8 +966,12 @@ def _run_stage3_point_pyscf_body(
     triples = None
     ccsd_t_total = None
     if want_triples:
-        triples = (symcc_result.triples if symcc_result is not None
-                   else float(mycc.ccsd_t(t1=t1, t2=t2, eris=eris)))
+        if symcc_result is not None:
+            triples = symcc_result.triples
+        else:
+            from ..point_timing import phase
+            with phase("triples"):
+                triples = float(mycc.ccsd_t(t1=t1, t2=t2, eris=eris))
         if ccsd_total is not None:
             ccsd_t_total = ccsd_total + triples
 

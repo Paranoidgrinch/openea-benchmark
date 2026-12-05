@@ -14,9 +14,12 @@ import json
 import os
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 LOG_NAME = "point_timings.jsonl"
+# the record of the point being measured in this thread / task, filled by ``phase``
+_CURRENT: ContextVar[dict | None] = ContextVar("openea_point_timing", default=None)
 
 
 def _reset_peak() -> bool:
@@ -45,10 +48,12 @@ def timed_point(log_dir: str | os.PathLike | None, **fields):
     dict yielded (e.g. status set by the caller) go into the log line."""
     extra: dict = {}
     reset = _reset_peak()
+    token = _CURRENT.set(extra)
     t0 = time.perf_counter()
     try:
         yield extra
     finally:
+        _CURRENT.reset(token)
         if log_dir:
             rec = {**fields, **extra, "wall_seconds": round(time.perf_counter() - t0, 3),
                    "peak_rss_mb": round(_peak_rss_mb(), 1) if reset and _peak_rss_mb() is not None else None,
@@ -61,3 +66,21 @@ def timed_point(log_dir: str | os.PathLike | None, **fields):
                     fh.write(json.dumps(rec, default=str) + "\n")
             except OSError:
                 pass
+
+
+@contextmanager
+def phase(name: str):
+    """Add the enclosed step's wall time to ``phases[name]`` of the point being measured and
+    the process memory high-water mark at its end to ``phase_peak_rss_mb[name]`` (the step
+    whose mark jumps raised the point's peak).  Outside a measured point it does nothing."""
+    rec = _CURRENT.get()
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        if rec is not None:
+            phases = rec.setdefault("phases", {})
+            phases[name] = round(phases.get(name, 0.0) + time.perf_counter() - t0, 3)
+            peak = _peak_rss_mb()
+            if peak is not None:
+                rec.setdefault("phase_peak_rss_mb", {})[name] = round(peak, 1)

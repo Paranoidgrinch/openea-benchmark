@@ -318,9 +318,14 @@ def scan_block(atoms, charge: int, occ: BlockOccupation, r0: float, policy: Symm
             from pyscf import scf as _scf
             dm0 = _scf.hf.init_guess_by_chkfile(mol, seed, project=None)
         chk = str(checkpoint_dir / f"{_block_id(charge, occ)}__R{r:.4f}.chk")
-        res = run_block_scf(mol, occ, method="DFT", xc=policy.functional, dm0=dm0, checkpoint=chk,
-                            following_steps=policy.following_steps, grid_level=policy.grid_level,
-                            dispersion=dispersion)
+        from .point_timing import timed_point
+        with timed_point(checkpoint_dir.parent, stage="symmetry_scout", request_id=Path(chk).stem,
+                         basis=policy.basis, charge=charge, spin_2s=occ.symmetry.two_s, method="DFT") as timing:
+            res = run_block_scf(mol, occ, method="DFT", xc=policy.functional, dm0=dm0, checkpoint=chk,
+                                following_steps=policy.following_steps, grid_level=policy.grid_level,
+                                dispersion=dispersion)
+            timing["status"] = "CONVERGED" if getattr(res, "converged", None) or (
+                isinstance(res, dict) and res.get("converged")) else "NOT_CONVERGED"
         return res
     runner = scf_runner or default_runner
     checkpoint_dir.mkdir(parents=True, exist_ok=True)

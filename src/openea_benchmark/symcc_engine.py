@@ -209,18 +209,22 @@ def symcc_ccsd_t(mf: Any, nfrozen: int, *, conv: float = 1.0e-8, max_cycle: int 
     diagnostic that is a norm or a maximum unchanged)."""
     from symcc.cc import solve
     from .axial.cholesky import ao_cholesky
-    chol = ao_cholesky(mf.mol, tol=cholesky_tol)
-    nvec = int(chol.shape[0])
-    spins = correlated_spins(mf, nfrozen, chol)
-    del chol
-    ints = _Integrals(spins)
-    H = blocked_hamiltonian(spins, ints)
-    r = solve(H, "ccsd", conv=conv, max_iter=max_cycle, diis_size=diis_size)
+    from .point_timing import phase
+    with phase("cc_integrals"):
+        chol = ao_cholesky(mf.mol, tol=cholesky_tol)
+        nvec = int(chol.shape[0])
+        spins = correlated_spins(mf, nfrozen, chol)
+        del chol
+        ints = _Integrals(spins)
+        H = blocked_hamiltonian(spins, ints)
+    with phase("ccsd"):
+        r = solve(H, "ccsd", conv=conv, max_iter=max_cycle, diis_size=diis_size)
     del H
     T = r["amplitudes"]
     triples = None
     if with_t and r["converged"]:
-        triples = triples_correction(T, spins, ints, float(r["correlation"]))
+        with phase("triples"):
+            triples = triples_correction(T, spins, ints, float(r["correlation"]))
     ints.drop_cache()
     t1 = tuple(np.asarray(getattr(T, k).to_dense()).T for k in ("a", "b"))
     t2 = tuple(np.asarray(getattr(T, k).to_dense()).transpose(2, 3, 0, 1) for k in ("aa", "ab", "bb"))

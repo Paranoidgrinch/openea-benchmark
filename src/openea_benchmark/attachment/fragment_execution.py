@@ -17,6 +17,8 @@ turn a smoke-test threshold into production dissociation evidence.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..heavy_elements import apply_hamiltonian, mole_basis_kwargs
 
 from contextlib import contextmanager
@@ -698,12 +700,18 @@ def run_atomic_fragment(
 ) -> AtomicFragmentResult:
     settings = settings or Stage3ExecutionSettings()
     retry_settings = retry_settings or AtomicFragmentSCFRetrySettings()
+    from ..point_timing import timed_point
+    log_dir = Path(settings.artifact_dir).parent if settings.artifact_dir and runner is None else None
     try:
-        if runner is None:
-            result = _run_atomic_fragment_configurations(request, settings, retry_settings,
-                                                         configuration_policy or AtomicConfigurationPolicy())
-        else:
-            result = runner(request, settings)
+        with timed_point(log_dir, stage="fragment", request_id=request.fragment_id,
+                         basis=str(getattr(request, "basis", None)), charge=getattr(request, "charge", None),
+                         spin_2s=getattr(request, "spin_2s", None)) as timing:
+            if runner is None:
+                result = _run_atomic_fragment_configurations(request, settings, retry_settings,
+                                                             configuration_policy or AtomicConfigurationPolicy())
+            else:
+                result = runner(request, settings)
+            timing["status"] = getattr(getattr(result, "status", None), "value", None)
     except Exception as exc:
         return _empty_result(
             request,
