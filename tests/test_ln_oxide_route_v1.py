@@ -734,3 +734,25 @@ def test_merged_reference_of_two_open_shells_is_orthonormal_per_block():
     ref = _merge_references(ints, [{-3: (a, None)}, {-3: (b, None)}], orthonormal=True)
     c = ref[-3][0]
     assert c.shape == (3, 2) and np.allclose(c.T @ s @ c, np.eye(2), atol=1e-10) and ref[-3][1].shape == (3, 0)
+
+
+def test_unconverged_configuration_cleared_only_by_far_converged_siblings():
+    """TbF (2026-12-04): non-Hund 4f10 arrangements converge in no SCF while the converged 4f10
+    arrangements lie 14.6 eV above the lowest SCF; they no longer block.  Siblings within
+    margin + spread, siblings of another rest occupation and no siblings keep them blocking."""
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    f7 = (3, 2, 1, 0, -1, -2, -3)
+    hund = LnXConfig(f7, (3, 2, 1))
+    other = LnXConfig(f7, (3, 1, 0))                 # same group, unconverged
+    with_d = LnXConfig(f7, (3, 1, 0), d_alpha=(2,))  # 4f10 5d1: another group
+    lone = LnXConfig(f7, (3, 2), s_alpha=1)          # 4f9 6s1, no converged sibling
+    ground = LnXConfig(f7, (3,), s_alpha=1, s_beta=1)
+    assert rb.screen_group(hund) == rb.screen_group(other) != rb.screen_group(with_d)
+    s0 = -100.0
+    far = (rb.UNCONVERGED_SCF_MARGIN_EV + rb.SIBLING_SPREAD_EV + 3.6) / rb.H2EV
+    near = (rb.UNCONVERGED_SCF_MARGIN_EV + rb.SIBLING_SPREAD_EV - 1.0) / rb.H2EV
+    blocking, cleared = rb.unconverged_by_siblings([other, with_d, lone], [(ground, s0), (hund, s0 + far)], s0)
+    assert [c["label"] for c in cleared] == [other.label()] and cleared[0]["sibling_scf_gap_ev"] > 14
+    assert blocking == [with_d.label(), lone.label()]
+    blocking, cleared = rb.unconverged_by_siblings([other], [(ground, s0), (hund, s0 + near)], s0)
+    assert blocking == [other.label()] and not cleared

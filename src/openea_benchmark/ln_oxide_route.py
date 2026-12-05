@@ -112,6 +112,9 @@ SCREEN_SCF_WINDOW_EV = 2.0
 SCREEN_WINDOW_EV = 0.5
 COMPETITOR_RECHECK_EV = 0.1
 UNCONVERGED_SCF_MARGIN_EV = 4.0
+# Largest SCF spread inside one screen_group (same f count and rest occupation, different f
+# arrangement / rest m) over the TbO and TbF screens (2026-12-04): 6.9 eV (TbF- 4f10 5d1, 45 members)
+SIBLING_SPREAD_EV = 7.0
 WALK_STEP_ANGSTROM = 0.02
 WALK_STEP_WEAK_ANGSTROM = 0.05     # dispersion-bound pairs (``bound_screen_distance`` "weak"): flat wells
 WEAK_SHIFT_ANGSTROM = 0.3          # CCSD(T) minimum this far from the SCF one: weakly bound
@@ -570,7 +573,8 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
     """Steps 1-2 for one charge: SCF of every configuration (free, frozen-f where the free SCF
     slides 4f -> 5d or fails), the SCREEN_KEEP_PER_F lowest of each f count within
     SCREEN_SCF_WINDOW_EV go to CCSD(T)/aDZ; candidates within the window; configurations that
-    converge nowhere block unless their SCF lies UNCONVERGED_SCF_MARGIN_EV above."""
+    converge nowhere block unless their SCF lies UNCONVERGED_SCF_MARGIN_EV above or, without an
+    SCF of their own, their converged siblings lie far above (``unconverged_by_siblings``)."""
     if cfgs is None:
         cfgs = screen_candidates(element, charge, partner)
 
@@ -630,12 +634,44 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
         rows.append(row)
     blocking = [row["label"] for row in rows if row["status"] != "COMPLETED"
                 and (row.get("scf_gap_ev") is None or row["scf_gap_ev"] < UNCONVERGED_SCF_MARGIN_EV)]
-    blocking += no_scf
+    no_scf_blocking, cleared = unconverged_by_siblings([c for c in cfgs if c.label() not in scf],
+                                                       [(c, e) for c, _, e in scf.values()], s0)
+    blocking += no_scf_blocking
     candidates = sorted((row for row in rows if row.get("gap_ev") is not None and row["gap_ev"] <= SCREEN_WINDOW_EV),
                         key=lambda row: row["gap_ev"])
     return {"status": "BLOCKED_UNCONVERGED" if blocking else "SCREENED", "rows": rows,
             "candidates": candidates, "blocking": blocking, "n_screened": len(cfgs),
-            "pruned_by_scf": pruned, "r_screen": r_screen}
+            "pruned_by_scf": pruned, "r_screen": r_screen, "no_scf": no_scf, "cleared_by_siblings": cleared}
+
+
+def screen_group(c) -> tuple:
+    """Configurations that differ only in the arrangement of their f electrons and in the m
+    of their other open-shell electrons: same f count, same 6s / 5d / rest / partner-shell
+    occupation counts."""
+    return (c.nf, c.ns, c.nd, c.n_rest, c.p_shell, c.n_p)
+
+
+def unconverged_by_siblings(unconverged, converged, s0: float) -> tuple[list, list]:
+    """(still blocking, cleared) for configurations whose SCF converges nowhere.  Without an
+    energy of their own they block, unless the lowest converged configuration of their
+    ``screen_group`` lies more than UNCONVERGED_SCF_MARGIN_EV + SIBLING_SPREAD_EV above the
+    lowest SCF of the charge: the group's members differ only by the f arrangement and the
+    ligand-field m of the rest electrons, whose SCF spread inside one group stays below
+    SIBLING_SPREAD_EV, so the unconverged member lies above the margin too (TbF, 2026-12-04:
+    the blocking 4f10 / 4f10 5d1 / 4f11 arrangements of an f count 14.6 / 14.7 / 29.6 eV up)."""
+    group_min: dict = {}
+    for c, e in converged:
+        k = screen_group(c)
+        group_min[k] = min(group_min.get(k, e), e)
+    blocking, cleared = [], []
+    for c in unconverged:
+        e = group_min.get(screen_group(c))
+        gap = None if e is None else (e - s0) * H2EV
+        if gap is not None and gap >= UNCONVERGED_SCF_MARGIN_EV + SIBLING_SPREAD_EV:
+            cleared.append({"label": c.label(), "sibling_scf_gap_ev": gap})
+        else:
+            blocking.append(c.label())
+    return blocking, cleared
 
 
 def quartic_minimum(points: Mapping[float, float], masses: tuple[float, float]) -> dict:
