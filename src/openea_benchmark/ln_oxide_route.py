@@ -115,6 +115,9 @@ UNCONVERGED_SCF_MARGIN_EV = 4.0
 # Largest SCF spread inside one screen_group (same f count and rest occupation, different f
 # arrangement / rest m) over the TbO and TbF screens (2026-12-04): 6.9 eV (TbF- 4f10 5d1, 45 members)
 SIBLING_SPREAD_EV = 7.0
+# rule 2 of unconverged_by_sector: stalled SCF energies (no convergence, so no variational bound)
+# count only this far above the margin
+STALLED_SCF_SAFETY_EV = 2.0
 WALK_STEP_ANGSTROM = 0.02
 WALK_STEP_WEAK_ANGSTROM = 0.05     # dispersion-bound pairs (``bound_screen_distance`` "weak"): flat wells
 WEAK_SHIFT_ANGSTROM = 0.3          # CCSD(T) minimum this far from the SCF one: weakly bound
@@ -294,7 +297,7 @@ def _compute_point(spec: PointSpec) -> dict:
         rec = {"status": "COMPLETED" if ok else ("SCF_NOT_CONVERGED" if not p.converged else "CC_NOT_CONVERGED"),
                "e_scf": p.e_scf, "scf_converged": p.converged, "correlation": p.correlation,
                "cc_status": p.cc_status, "cc_diagnostics": p.cc_diagnostics, "s2": p.s2,
-               "f_purity": p.f_purity, "scf_model": p.scf_model}
+               "f_purity": p.f_purity, "scf_model": p.scf_model, "scf_solver": getattr(p, "scf_solver", "DIIS")}
     return rec
 
 
@@ -314,13 +317,21 @@ def accepted(rec: dict) -> dict:
     return rec
 
 
+def stale(rec: dict) -> bool:
+    """A failed SCF stored before the SCF rescue chain had SGM (no ``scf_solver`` in the record):
+    recomputed instead of reused (UO / TbF / UC route tests: 136 / 218 / 149 such points)."""
+    return rec.get("status") == "SCF_NOT_CONVERGED" and "scf_solver" not in rec
+
+
 def cached_point(spec: PointSpec, cache: Path, fn: Callable[[PointSpec], dict] = compute_point) -> dict:
     path = Path(cache) / f"{spec.key()}.json"
     if path.is_file():
-        return accepted(json.loads(path.read_text()))
+        rec = json.loads(path.read_text())
+        if not stale(rec):
+            return accepted(rec)
     from .point_timing import timed_point
     with timed_point(Path(cache).parent if fn is compute_point else None, stage="route_b", request_id=spec.key(),
-                     basis=spec.basis, method="+".join(spec.methods) or "so", cv=spec.cv,
+                     basis=spec.basis, method="so" if spec.so else ("+".join(spec.methods) or "scf"), cv=spec.cv,
                      estimate_mb=round(spec.reserve_mb())) as timing:
         rec = fn(spec)
         timing["status"] = rec.get("status")
@@ -599,15 +610,19 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
     free = _run_points([spec(c, False, ()) for c in cfgs], cache, fn)
     scf = {}
     retry = []
+    failed: dict[str, list] = {}
     for c, rec in zip(cfgs, free):
         purity = min((rec.get("f_purity") or {}).values(), default=1.0)
         if rec["status"] != "COMPLETED" or purity < 0.8:
             retry.append(c)
+            failed.setdefault(c.label(), []).append(rec)
         else:
             scf[c.label()] = (c, False, float(rec["e_scf"]))
     for c, rec in zip(retry, _run_points([spec(c, True, ()) for c in retry], cache, fn)):
         if rec["status"] == "COMPLETED":
             scf[c.label()] = (c, True, float(rec["e_scf"]))
+        else:
+            failed.setdefault(c.label(), []).append(rec)
     no_scf = [c.label() for c in cfgs if c.label() not in scf]
     by_f: dict[int, list] = {}
     for c, freeze, e in scf.values():   # aufbau partners too: all rest sectors of one f count together
@@ -650,14 +665,18 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
         rows.append(row)
     blocking = [row["label"] for row in rows if row["status"] != "COMPLETED"
                 and (row.get("scf_gap_ev") is None or row["scf_gap_ev"] < UNCONVERGED_SCF_MARGIN_EV)]
-    no_scf_blocking, cleared = unconverged_by_siblings([c for c in cfgs if c.label() not in scf],
-                                                       [(c, e) for c, _, e in scf.values()], s0)
+    unconverged = [c for c in cfgs if c.label() not in scf]
+    no_scf_blocking, cleared = unconverged_by_siblings(unconverged, [(c, e) for c, _, e in scf.values()], s0)
+    still = [c for c in unconverged if c.label() in set(no_scf_blocking)]
+    no_scf_blocking, by_sector, by_stall = unconverged_by_sector(
+        still, failed, [c for c, _, _ in scf.values()], s0, element, partner)
     blocking += no_scf_blocking
     candidates = sorted((row for row in rows if row.get("gap_ev") is not None and row["gap_ev"] <= SCREEN_WINDOW_EV),
                         key=lambda row: row["gap_ev"])
     return {"status": "BLOCKED_UNCONVERGED" if blocking else "SCREENED", "rows": rows,
             "candidates": candidates, "blocking": blocking, "n_screened": len(cfgs),
-            "pruned_by_scf": pruned, "r_screen": r_screen, "no_scf": no_scf, "cleared_by_siblings": cleared}
+            "pruned_by_scf": pruned, "r_screen": r_screen, "no_scf": no_scf, "cleared_by_siblings": cleared,
+            "cleared_by_sector": by_sector, "cleared_without_converged_scf": by_stall}
 
 
 def screen_group(c) -> tuple:
@@ -688,6 +707,41 @@ def unconverged_by_siblings(unconverged, converged, s0: float) -> tuple[list, li
         else:
             blocking.append(c.label())
     return blocking, cleared
+
+
+def symmetry_sector(c, partner: str, element: str) -> tuple:
+    """The determinant's symmetry sector: (alpha, beta) occupation of every m block."""
+    from .axial.ln_diatomic import molecular_occupation
+    return tuple(sorted(molecular_occupation(c, partner, element).items()))
+
+
+def unconverged_by_sector(unconverged, failed: Mapping[str, list], converged, s0: float, element: str,
+                          partner: str) -> tuple[list, list, list]:
+    """(still blocking, cleared by sector, cleared without a converged SCF) for configurations whose
+    SCF converges nowhere and for which SGM found no stationary point (scf_solver
+    SGM_NO_STATIONARY_POINT in a record: no determinant of that orbital character exists at
+    this geometry, the SCF slides into another solution of the same symmetry).
+    Rule 1: a converged configuration with the same symmetry sector (identical occupation of every
+    m block and spin) represents the sector -> not blocking (UO 2026-12-05: 12 anion 5f2 7s2 6d1
+    and one neutral 5f1 m=0 7s2 6d1 m=2 arrangement, whose f <-> d swapped siblings converge).
+    Rule 2: without such a sibling, every stalled SCF energy of the configuration (free, frozen f,
+    after SGM) lies more than UNCONVERGED_SCF_MARGIN_EV + STALLED_SCF_SAFETY_EV above the lowest
+    SCF -> not blocking, but listed for a warning (no variational bound without convergence; UO
+    neutral 5f1 m=0 7s2 6d1 m=0: MOM, IMOM, aufbau and SGM all stall 7.1-7.2 eV up)."""
+    sectors = {symmetry_sector(c, partner, element): c.label() for c in converged}
+    blocking, by_sector, by_stall = [], [], []
+    for c in unconverged:
+        recs = failed.get(c.label(), [])
+        no_point = any(r.get("scf_solver") == "SGM_NO_STATIONARY_POINT" for r in recs)
+        sibling = sectors.get(symmetry_sector(c, partner, element))
+        energies = [float(r["e_scf"]) for r in recs if r.get("e_scf") is not None]
+        if no_point and sibling is not None:
+            by_sector.append({"label": c.label(), "sector_represented_by": sibling})
+        elif no_point and energies and (min(energies) - s0) * H2EV >= UNCONVERGED_SCF_MARGIN_EV + STALLED_SCF_SAFETY_EV:
+            by_stall.append({"label": c.label(), "stalled_scf_gap_ev": (min(energies) - s0) * H2EV})
+        else:
+            blocking.append(c.label())
+    return blocking, by_sector, by_stall
 
 
 def quartic_minimum(points: Mapping[float, float], masses: tuple[float, float]) -> dict:
@@ -971,6 +1025,12 @@ def final_verdict(route: Mapping[str, Any]) -> dict:
     warnings = [f"route B (axial determinants, f-element diatomic); competitor widening "
                 f"{route['competitor_widening_ev']}"] if route.get("competitor_widening_ev") else \
         ["route B (axial determinants, f-element diatomic)"]
+    for role, chain in (route.get("charges") or {}).items():
+        stalled = ((chain or {}).get("screen") or {}).get("cleared_without_converged_scf") or []
+        if stalled:
+            warnings.append(f"route B {role} screen: {len(stalled)} configuration(s) without a converged SCF "
+                            f"excluded by stalled SCF energies (no variational bound): "
+                            + ", ".join(f"{x['label']} (+{x['stalled_scf_gap_ev']:.1f} eV)" for x in stalled))
     if hi < 0.0:
         return {"outcome": "UNBOUND", "blocking": [], "warnings": warnings,
                 "reason": "EA_0 interval below zero (route B)"}

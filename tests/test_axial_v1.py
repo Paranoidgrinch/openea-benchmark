@@ -306,3 +306,90 @@ def test_solution_with_large_singles_is_not_accepted(engine, monkeypatch):
     monkeypatch.setattr(acc, "MAX_T1_ACCEPTED", 0.5 * diag[key]["max_t1"])
     with pytest.raises(acc.CCNotConverged, match="max \\|t1\\|"):
         axial_cc(ints, ref, mol.nelectron, 1, ("ccsd(t)",))
+
+
+def _scrambled(res, seed=3, angle=0.05):
+    """The converged orbitals rotated by random occupied-virtual angles within each m block."""
+    from scipy.linalg import expm
+
+    from openea_benchmark.axial.scf import AxialUHFResult
+    rng = np.random.default_rng(seed)
+    coeffs = []
+    for sp in (0, 1):
+        c, m, no = res.mo_coeff[sp], np.asarray(res.mo_m[sp]), res.nocc[sp]
+        k = np.zeros((c.shape[1], c.shape[1]))
+        blk = rng.uniform(-angle, angle, (c.shape[1] - no, no)) * (m[no:, None] == m[None, :no])
+        k[no:, :no], k[:no, no:] = blk, -blk.T
+        coeffs.append(c @ expm(k))
+    return AxialUHFResult(e_tot=0.0, converged=False, cycles=0, mo_coeff=tuple(coeffs), mo_energy=res.mo_energy,
+                          nocc=res.nocc, mo_m=res.mo_m, s2=0.0)
+
+
+@pytest.mark.parametrize("occupation,spin", [(X3, 2), (A1, 0)])
+def test_square_gradient_minimization_returns_to_the_stationary_determinant(occupation, spin):
+    """SGM from orbitals rotated 0.05 rad away from a converged determinant (NH X 3Sigma-, the
+    minimum; NH a 1Delta pi+^2, an excited determinant held by MOM) converges back to it: same
+    energy, gradient below the threshold."""
+    from openea_benchmark.axial.scf import axial_uhf_sgm
+    mol = nh("cc-pvdz", spin=spin)
+    ints = axial_integrals(mol, cholesky_tol=1e-10)
+    ref = axial_uhf(ints, occupation, minao_density(mol, ints))
+    assert ref.converged
+    out = axial_uhf_sgm(ints, _scrambled(ref), conv_tol_grad=1e-6)
+    assert out.converged and out.solver == "SGM"
+    assert out.e_tot == pytest.approx(ref.e_tot, abs=1e-8)
+
+
+@pytest.mark.parametrize("sgm_converges", [True, False])
+def test_diatomic_scf_hands_an_unconverged_determinant_to_sgm(monkeypatch, sgm_converges):
+    """diatomic_scf: a DIIS SCF that does not converge goes to SGM from its end point with the
+    same reference and freezing; a converged SGM result replaces it, a failed one does not."""
+    import types
+
+    from openea_benchmark.axial import ln_diatomic as ld
+    from openea_benchmark.axial import scf as ascf
+    calls = {}
+    stalled = types.SimpleNamespace(converged=False, solver="DIIS", e_tot=-1.0)
+    rescued = types.SimpleNamespace(converged=sgm_converges, solver="SGM", e_tot=-1.1)
+    monkeypatch.setattr(ld, "embedded_start", lambda *a, **k: ("mol", "ints", {"ref": 1}, "start", "ion"))
+    monkeypatch.setattr(ld, "molecular_occupation", lambda *a, **k: {0: (1, 1)})
+    monkeypatch.setattr(ascf, "axial_uhf", lambda *a, **k: stalled)
+
+    def sgm(ints, res, **kw):
+        calls.update(start=res, **kw)
+        return rescued
+    monkeypatch.setattr(ascf, "axial_uhf_sgm", sgm)
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    _, _, res, _ = ld.diatomic_scf("U", "O", LnXConfig((0,), (), 1, 1, (2,), (), series="An"), 1.9, freeze_f=True)
+    assert calls["start"] is stalled and calls["freeze_reference"] is True and calls["reference"] == {"ref": 1}
+    assert res is (rescued if sgm_converges else stalled)
+
+
+def test_sgm_stagnation_criterion():
+    """No 10 % improvement of max |F_ai| over SGM_STAGNATION_WINDOW steps: Delta sits at a nonzero
+    minimum (UO 5f1 m=0 7s2 6d1: 3.9e-3 for 150 steps); steady decrease is progress."""
+    from openea_benchmark.axial.scf import sgm_stagnated
+    flat = [4.3e-3] * 5 + [3.95e-3, 3.92e-3, 3.91e-3, 3.91e-3, 3.91e-3, 3.91e-3]
+    falling = [4e-3 * 0.8 ** k for k in range(11)]
+    assert sgm_stagnated(flat, window=5) and not sgm_stagnated(falling, window=5)
+    assert not sgm_stagnated(flat[:5], window=5)
+
+
+def test_scf_stops_when_the_gradient_stagnates(monkeypatch):
+    """The DIIS SCF asks the stagnation criterion (sgm_stagnated, tested on its own) every cycle
+    with the gradient history and its window, stops as not converged when it fires, and runs on
+    with stagnation_window=0."""
+    from openea_benchmark.axial import scf as ascf
+    seen = []
+
+    def fires_at_ten(history, window=None):
+        seen.append((len(history), window))
+        return len(history) >= 10
+    monkeypatch.setattr(ascf, "sgm_stagnated", fires_at_ten)
+    mol = nh("cc-pvdz", spin=2)
+    ints = axial_integrals(mol, cholesky_tol=1e-10)
+    stopped = ascf.axial_uhf(ints, X3, minao_density(mol, ints), conv_tol_grad=0.0, max_cycle=300)
+    assert not stopped.converged and stopped.cycles == 10 and seen[-1] == (10, ascf.SCF_STAGNATION_WINDOW)
+    seen.clear()
+    full = ascf.axial_uhf(ints, X3, minao_density(mol, ints), conv_tol_grad=0.0, max_cycle=30, stagnation_window=0)
+    assert full.cycles == 30 and not seen

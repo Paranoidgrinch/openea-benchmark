@@ -103,6 +103,7 @@ class OxidePoint:
     scf_model: str = "free"
     cc_status: str = "NOT_RUN"
     cc_diagnostics: dict = field(default_factory=dict)
+    scf_solver: str = "DIIS"      # "SGM": converged by square-gradient minimization
 
 
 def _ln_basis(element, x, uncontract: bool = False, cv: bool = False):

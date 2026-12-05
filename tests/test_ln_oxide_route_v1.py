@@ -774,3 +774,45 @@ def test_cached_point_with_large_singles_is_read_as_not_converged(tmp_path):
     good = {**bad, "cc_diagnostics": {"ccsd": {"max_t1": 0.5 * MAX_T1_ACCEPTED}}}
     path.write_text(json.dumps(good))
     assert rb.cached_point(spec, tmp_path, lambda s: pytest.fail("recomputed"))["status"] == "COMPLETED"
+
+
+def test_unconverged_configuration_rules_by_symmetry_sector():
+    """Rule 1: no stationary point (SGM) and a converged configuration of the same symmetry sector
+    -> cleared; rule 2: no stationary point, no sibling, every stalled energy above margin +
+    safety -> cleared with a warning; otherwise (old records without SGM, or too low) blocking."""
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    s0 = -100.0
+    swapped = LnXConfig((0,), (), 1, 1, (2,), (), series="An")    # 5f1 m=0, 6d1 m=2
+    sibling = LnXConfig((2,), (), 1, 1, (0,), (), series="An")    # 5f1 m=2, 6d1 m=0: same sector
+    lonely = LnXConfig((0,), (), 1, 1, (0,), (), series="An")     # 5f1 m=0, 6d1 m=0: own sector
+    assert rb.symmetry_sector(swapped, "O", "U") == rb.symmetry_sector(sibling, "O", "U")
+    assert rb.symmetry_sector(lonely, "O", "U") != rb.symmetry_sector(sibling, "O", "U")
+    sgm = {"status": "SCF_NOT_CONVERGED", "scf_solver": "SGM_NO_STATIONARY_POINT"}
+    high = (rb.UNCONVERGED_SCF_MARGIN_EV + rb.STALLED_SCF_SAFETY_EV + 1.0) / rb.H2EV
+    low = (rb.UNCONVERGED_SCF_MARGIN_EV + rb.STALLED_SCF_SAFETY_EV - 1.0) / rb.H2EV
+    failed = {swapped.label(): [{**sgm, "e_scf": s0 + 0.03}], lonely.label(): [{**sgm, "e_scf": s0 + high}]}
+    blocking, by_sector, by_stall = rb.unconverged_by_sector([swapped, lonely], failed, [sibling], s0, "U", "O")
+    assert by_sector == [{"label": swapped.label(), "sector_represented_by": sibling.label()}]
+    assert [x["label"] for x in by_stall] == [lonely.label()] and not blocking
+    failed[lonely.label()] = [{**sgm, "e_scf": s0 + high}, {**sgm, "e_scf": s0 + low}]      # one stall too low
+    assert rb.unconverged_by_sector([lonely], failed, [sibling], s0, "U", "O")[0] == [lonely.label()]
+    old = {swapped.label(): [{"status": "SCF_NOT_CONVERGED", "e_scf": s0}]}                 # before SGM
+    assert rb.unconverged_by_sector([swapped], old, [sibling], s0, "U", "O")[0] == [swapped.label()]
+
+
+def test_failed_scf_from_before_sgm_is_recomputed(tmp_path):
+    spec = rb.PointSpec("U", {"f_alpha": [0]}, 1.9, "D")
+    path = tmp_path / f"{spec.key()}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"status": "SCF_NOT_CONVERGED", "e_scf": -1.0}))
+    fresh = {"status": "SCF_NOT_CONVERGED", "e_scf": -1.1, "scf_solver": "SGM_NO_STATIONARY_POINT"}
+    assert rb.cached_point(spec, tmp_path, lambda s: fresh)["scf_solver"] == "SGM_NO_STATIONARY_POINT"
+    assert rb.cached_point(spec, tmp_path, lambda s: pytest.fail("recomputed twice"))["e_scf"] == -1.1
+
+
+def test_final_verdict_warns_about_configurations_excluded_without_converged_scf():
+    route = {"status": "CLEARED", "ea0_lower_ev": 1.0, "ea0_upper_ev": 1.2, "ea0_ev": 1.1,
+             "charges": {"neutral": {"screen": {"cleared_without_converged_scf": [
+                 {"label": "5f1[a0] 7s2 6d1[a0] ML=0 2S=2", "stalled_scf_gap_ev": 7.14}]}}}}
+    v = rb.final_verdict(route)
+    assert any("without a converged SCF" in w and "+7.1 eV" in w for w in v["warnings"])

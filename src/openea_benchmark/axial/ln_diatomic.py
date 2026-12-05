@@ -20,6 +20,8 @@ model and are not covered.
 """
 from __future__ import annotations
 
+import dataclasses
+
 import itertools
 from dataclasses import dataclass
 
@@ -200,6 +202,8 @@ def frozen_core_counts(element: str, partner: str, cv: bool = False) -> tuple[in
 
 
 CORE_LOCALIZATION = 0.95
+SGM_RESCUE = True                     # square-gradient minimization after a DIIS SCF that does not converge
+SGM_MAX_ITER = 300
 RESCUE_LEVEL_SHIFT_FROZEN_F = 0.5     # rest (aufbau) configurations, frozen-f SCF   # a frozen core orbital lies on one atom (Mulliken weight)
 
 
@@ -613,6 +617,19 @@ def diatomic_scf(element: str, partner: str, cfg: LnXConfig, r: float, x: str = 
     res = axial_uhf(ints, molecular_occupation(cfg, partner, element), start, reference=ref, level_shift=level_shift,
                     follow="update", max_cycle=max_cycle, diis_space=diis_space, diis_start=diis_start,
                     freeze_reference=freeze_f, conv_tol_grad=conv_tol_grad, verbose=verbose)
+    if not res.converged and SGM_RESCUE:
+        # excited determinants are saddle points of E: DIIS / MOM / IMOM circle around them (UO 5f1
+        # m=0 7s2 6d1 and 5f2 7s2 6d1 arrangements, 2026-12-05: grad ~3e-3 after 300 cycles with
+        # shift 0.1 or 0.5, MOM or IMOM, free or frozen f); square-gradient minimization from the
+        # end point converges to the stationary point; the f character is checked by the caller
+        from .scf import axial_uhf_sgm
+        sgm = axial_uhf_sgm(ints, res, reference=ref, freeze_reference=freeze_f, max_iter=SGM_MAX_ITER,
+                            conv_tol_grad=max(conv_tol_grad, 1e-5), verbose=verbose)
+        if sgm.converged:
+            res = sgm
+        elif sgm.solver == "SGM_NO_STATIONARY_POINT":
+            # recorded: the screen treats such a determinant by its symmetry sector
+            res = dataclasses.replace(res, solver=sgm.solver)
     return mol, ints, res, ion
 
 
@@ -672,7 +689,7 @@ def diatomic_point(element: str, partner: str, cfg: LnXConfig, r: float, x: str 
     closed_f = dict(F_SERIES[cfg.series].ion_closed).get(3, 0)
     point = OxidePoint(cfg, mol.charge, r, res.e_tot, res.converged, res.s2,
                        f_purity(mol, ints, res, cfg, closed_f=closed_f), {}, ion.e_tot,
-                       "frozen_f" if freeze_f else "free")
+                       "frozen_f" if freeze_f else "free", scf_solver=getattr(res, "solver", "DIIS"))
     if methods and res.converged:
         try:
             ref, nfz = frozen_first(mol, ints, res, element, partner)

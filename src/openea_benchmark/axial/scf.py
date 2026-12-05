@@ -214,13 +214,15 @@ class AxialUHFResult:
     nocc: tuple              # (n_alpha, n_beta)
     mo_m: tuple
     s2: float                # <S^2> of the determinant
+    solver: str = "DIIS"     # "SGM": converged by square-gradient minimization (axial_uhf_sgm)
 
 
 def axial_uhf(ints: AxialIntegrals, occupation: dict[int, tuple[int, int]], dm0, *,
               reference: dict | None = None, max_cycle: int = 300, conv_tol: float = 1e-10,
               conv_tol_grad: float = 1e-7, diis_space: int = 12, level_shift: float = 0.0,
               follow: str = "update", block_of_ao: np.ndarray | None = None,
-              diis_start: int = 2, freeze_reference: bool = False, verbose: bool = False) -> AxialUHFResult:
+              diis_start: int = 2, freeze_reference: bool = False, verbose: bool = False,
+              stagnation_window: int | None = None) -> AxialUHFResult:
     """UHF of one axial determinant: (n_alpha, n_beta) fixed per m block (as the UO pilot GHF).
 
     ``reference``: {m: (C_alpha_occ, C_beta_occ)} block orbitals to follow by maximum overlap
@@ -236,8 +238,16 @@ def axial_uhf(ints: AxialIntegrals, occupation: dict[int, tuple[int, int]], dm0,
     molecule (TbO 4f9: the m = 2 beta f electron goes to 5d over ~100 cycles, with DIIS the
     SCF circles at grad 4e-3).  Converged: stationary except for rotations of the frozen
     orbitals, which CC relaxes (T1); the returned orbitals are semicanonical (true Fock
-    diagonal within occupied and within virtual orbitals of each block and spin)."""
+    diagonal within occupied and within virtual orbitals of each block and spin).
+
+    ``stagnation_window`` (default SCF_STAGNATION_WINDOW): stop as not converged once the gradient
+    has not improved by 10 % over that many cycles (route tests 2026-12-05: 43-69 % of the screen
+    time went into SCFs that ran all 300 cycles without converging; UO 5f1 m=0 7s2 6d1 circled at
+    grad 3e-3 from cycle 12 on); the caller's rescue (frozen f, SGM) starts from there.  None:
+    SCF_STAGNATION_WINDOW, 0: run to max_cycle."""
     from pyscf.lib.diis import DIIS
+    window = SCF_STAGNATION_WINDOW if stagnation_window is None else stagnation_window
+    grads: list = []
     keys = [int(k) for k in ints.m] if block_of_ao is None else [tuple(k) for k in block_of_ao]
     blocks = {}
     for i, k in enumerate(keys):
@@ -333,6 +343,9 @@ def axial_uhf(ints: AxialIntegrals, occupation: dict[int, tuple[int, int]], dm0,
         if e_old is not None and abs(e_tot - e_old) < conv_tol and grad < conv_tol_grad:
             converged = True
             break
+        grads.append(grad)
+        if window and sgm_stagnated(grads, window):
+            break
         e_old = e_tot
         if diis_space and cycle >= diis_start:
             fa, fb = diis.update(np.array([fa, fb]), err)
@@ -369,6 +382,175 @@ def axial_uhf(ints: AxialIntegrals, occupation: dict[int, tuple[int, int]], dm0,
     s2 = float(sz * (sz + 1) + noccs[1] - np.sum(ov ** 2))
     return AxialUHFResult(e_tot=e_tot, converged=converged, cycles=cycle, mo_coeff=tuple(coeffs),
                           mo_energy=tuple(energies), nocc=tuple(noccs), mo_m=tuple(mss), s2=s2)
+
+
+SCF_STAGNATION_WINDOW = 40  # DIIS cycles without a 10 % lower gradient: the SCF circles, stop
+SGM_MAX_STEP = 0.1          # largest orbital rotation (rad) per SGM step
+SGM_FD_STEP = 1.0e-4        # finite-difference step (rad) of the Hessian-gradient product
+SGM_MIN_GAP = 0.05          # floor of |e_a - e_i| (Eh) in the preconditioner
+SGM_STAGNATION_WINDOW = 30  # steps without a 10 % lower max |F_ai| than before: no stationary point
+
+
+def sgm_stagnated(history: list, window: int | None = None) -> bool:
+    """True when the last ``window`` values of max |F_ai| bring no 10 % improvement over the best
+    value before them (Delta at a nonzero minimum)."""
+    window = SGM_STAGNATION_WINDOW if window is None else window
+    return len(history) > window and min(history[-window:]) > 0.9 * min(history[:-window])
+
+
+def axial_uhf_sgm(ints: AxialIntegrals, start: AxialUHFResult, *, reference: dict | None = None,
+                  freeze_reference: bool = False, max_iter: int = 300, conv_tol_grad: float = 1e-5,
+                  history: int = 10, verbose: bool = False) -> AxialUHFResult:
+    """Square-gradient minimization (Hait & Head-Gordon, J. Chem. Theory Comput. 2020) of one axial
+    determinant, started from ``start`` (the end point of a DIIS run that did not converge):
+    minimizes Delta = |g|^2, g_ai = 2 F_ai (occupied i, virtual a of the same m block and spin),
+    instead of the energy.  Every stationary point, minimum or saddle, is a zero of Delta, so an
+    excited determinant (a saddle of E: DIIS and MOM slide off it towards the lower solution of
+    the same block occupation, UO 5f1 m=0 7s2 6d1 at 1.9 A: grad 3e-3 after 300 cycles) is
+    converged instead.  grad Delta = 2 H g from a forward finite difference of g along g (one
+    more Fock build per step), L-BFGS with backtracking on Delta, rotations at most SGM_MAX_STEP.
+    ``freeze_reference``: occupied orbitals inside the span of the reference orbitals (the frozen
+    open f) are not rotated, as in ``axial_uhf``.  The result is semicanonical per block (occupied
+    and virtual separately); whether it is the intended determinant (f character) is checked by
+    the caller.  Converged when max |F_ai| < conv_tol_grad."""
+    h, s, eri = ints.hcore, ints.ovlp, ints.eri
+    na, nb = start.nocc
+    nocc = (na, nb)
+    C = [np.array(start.mo_coeff[0]), np.array(start.mo_coeff[1])]
+    ms = [np.asarray(start.mo_m[0]), np.asarray(start.mo_m[1])]
+    # allowed rotations (a, i): same m block, i not frozen
+    masks = []
+    for spin in (0, 1):
+        no = nocc[spin]
+        movable = np.ones(no, bool)
+        if freeze_reference and reference:
+            for i in range(no):
+                k = int(ms[spin][i])
+                pair = reference.get(k)
+                p = None if pair is None else pair[spin]
+                if p is not None and p.shape[1]:
+                    idx = np.flatnonzero(np.asarray(ints.m) == k)
+                    w = float(np.sum((p.T @ s[np.ix_(idx, idx)] @ C[spin][idx, i]) ** 2))
+                    movable[i] = w < 0.999
+        same = ms[spin][no:, None] == ms[spin][None, :no]
+        masks.append(same & movable[None, :])
+
+    def evaluate(Cs):
+        ds = [c[:, :nocc[sp]] @ c[:, :nocc[sp]].T for sp, c in enumerate(Cs)]
+        (ja, ka), (jb, kb) = coulomb_exchange(eri, ds[0]), coulomb_exchange(eri, ds[1])
+        fs = (h + ja + jb - ka, h + ja + jb - kb)
+        e = float(np.sum(h * (ds[0] + ds[1])) + 0.5 * (np.sum((ja + jb) * (ds[0] + ds[1])) - np.sum(ka * ds[0])
+                                                       - np.sum(kb * ds[1])) + ints.energy_nuc)
+        fmo = [Cs[sp].T @ fs[sp] @ Cs[sp] for sp in (0, 1)]
+        g = np.concatenate([2.0 * fmo[sp][nocc[sp]:, :nocc[sp]][masks[sp]] for sp in (0, 1)])
+        # diagonal curvature of Delta ~ (2 * 4 (e_a - e_i))^2 / 2: preconditioner, positive also
+        # where a virtual lies below an occupied orbital (excited determinants)
+        gap = np.concatenate([(np.diag(fmo[sp])[nocc[sp]:, None] - np.diag(fmo[sp])[None, :nocc[sp]])[masks[sp]]
+                              for sp in (0, 1)])
+        evaluate.precond = 32.0 * np.maximum(gap ** 2, SGM_MIN_GAP ** 2)
+        return e, g, fs
+
+    def rotate(Cs, x):
+        from scipy.linalg import expm
+        out, pos = [], 0
+        for sp in (0, 1):
+            no, n = nocc[sp], Cs[sp].shape[1]
+            k = np.zeros((n, n))
+            m = int(masks[sp].sum())
+            blk = np.zeros(masks[sp].shape)
+            blk[masks[sp]] = x[pos:pos + m]
+            pos += m
+            k[no:, :no] = blk
+            k[:no, no:] = -blk.T
+            out.append(Cs[sp] @ expm(k))
+        return out
+
+    def limited(x):
+        big = float(np.abs(x).max(initial=0.0))
+        return x * (SGM_MAX_STEP / big) if big > SGM_MAX_STEP else x
+
+    def delta_grad(Cs, g):
+        """grad of Delta = |g|^2 at Cs: 2 H g, H g by a forward difference of g along g."""
+        norm = float(np.abs(g).max(initial=0.0))
+        if norm == 0.0:
+            return np.zeros_like(g)
+        eps = SGM_FD_STEP / norm
+        _, g2, _ = evaluate(rotate(Cs, eps * g))
+        return 2.0 * (g2 - g) / eps
+
+    e, g, fs = evaluate(C)
+    precond = evaluate.precond
+    grad_delta = delta_grad(C, g)
+    s_hist, y_hist = [], []
+    converged = stagnated = False
+    it = 0
+    best = []
+    for it in range(1, max_iter + 1):
+        gmax = 0.5 * float(np.abs(g).max(initial=0.0))
+        if verbose:
+            print(f"sgm {it:3d}  E = {e:.12f}  max|F_ai| = {gmax:.2e}", flush=True)
+        if gmax < conv_tol_grad:
+            converged = True
+            break
+        best.append(gmax)
+        if sgm_stagnated(best):
+            # Delta stays at a nonzero minimum: no stationary point of this determinant nearby
+            # (UO 5f1 m=0 7s2 6d1 at 1.9 A: max |F_ai| 3.9e-3 for 150 steps)
+            stagnated = True
+            break
+        # L-BFGS direction on Delta
+        q = grad_delta.copy()
+        alphas = []
+        for sv, yv in reversed(list(zip(s_hist, y_hist))):
+            rho = 1.0 / float(yv @ sv)
+            a = rho * float(sv @ q)
+            alphas.append((a, rho, sv, yv))
+            q -= a * yv
+        q /= precond                   # initial inverse curvature: diagonal preconditioner
+        for a, rho, sv, yv in reversed(alphas):
+            b = rho * float(yv @ q)
+            q += (a - b) * sv
+        direction = -limited(q)
+        d0 = float(g @ g)
+        step = 1.0
+        for _ in range(8):     # backtracking on Delta
+            trial = rotate(C, step * direction)
+            e_t, g_t, fs_t = evaluate(trial)
+            if float(g_t @ g_t) < d0:
+                break
+            step *= 0.5
+        else:
+            s_hist, y_hist = [], []    # no descent: restart the history from steepest descent
+            trial, e_t, g_t, fs_t = rotate(C, -limited(1e-2 * grad_delta)), None, None, None
+            e_t, g_t, fs_t = evaluate(trial)
+        precond = evaluate.precond     # of the accepted point (delta_grad evaluates a displaced one)
+        new_grad = delta_grad(trial, g_t)
+        sv, yv = step * direction, new_grad - grad_delta
+        if float(yv @ sv) > 1e-12:
+            s_hist.append(sv); y_hist.append(yv)
+            s_hist, y_hist = s_hist[-history:], y_hist[-history:]
+        C, e, g, fs, grad_delta = trial, e_t, g_t, fs_t, new_grad
+    # semicanonical per block: occupied and virtual separately, occupied first in energy order
+    coeffs, energies, mss = [], [], []
+    for sp in (0, 1):
+        no = nocc[sp]
+        c, f, m_of = C[sp].copy(), fs[sp], ms[sp].copy()
+        energy = np.zeros(c.shape[1])
+        for k in np.unique(m_of):
+            for cols in (np.flatnonzero(m_of[:no] == k), no + np.flatnonzero(m_of[no:] == k)):
+                if cols.size:
+                    e_k, v = np.linalg.eigh(c[:, cols].T @ f @ c[:, cols])
+                    c[:, cols], energy[cols] = c[:, cols] @ v, e_k
+        occ_flag = np.arange(c.shape[1]) < no
+        order = np.lexsort((energy, ~occ_flag))
+        coeffs.append(c[:, order]); energies.append(energy[order]); mss.append(m_of[order])
+    ca, cb = coeffs[0][:, :na], coeffs[1][:, :nb]
+    ov = ca.T @ s @ cb
+    sz = 0.5 * (na - nb)
+    s2 = float(sz * (sz + 1) + nb - np.sum(ov ** 2))
+    return AxialUHFResult(e_tot=e, converged=converged, cycles=it, mo_coeff=tuple(coeffs),
+                          mo_energy=tuple(energies), nocc=(na, nb), mo_m=tuple(mss), s2=s2,
+                          solver="SGM_NO_STATIONARY_POINT" if stagnated else "SGM")
 
 
 def atomic_blocks(mol, ints: AxialIntegrals) -> np.ndarray:
