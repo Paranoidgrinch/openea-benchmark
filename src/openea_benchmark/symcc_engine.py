@@ -13,9 +13,10 @@ n_v^3 n_o integral blocks.
 
 Measured 2026-12-05 (VO 4Sigma-, UHF, frozen [Ar] + O 1s, 8 threads on a loaded node), against
 Route A's production PySCF path (blockwise UCCSD integrals, ``uccsd_eris``), same SCF:
-aug-cc-pVTZ 99 s / 2.65 GB against 219 s / 2.59 GB; aug-cc-pVQZ 587 s / 10.8 GB against
-1011 s / 17.1 GB (CCSD 165 s against 640 s, (T) 195 s against 202 s, integrals incl. Cholesky
-196 s against 128 s); CCSD within 9e-9 Eh, (T) within 4e-9 Eh.  The Cholesky tolerance sets
+aug-cc-pVTZ 99 s / 2.65 GB against 219 s / 2.59 GB; aug-cc-pVQZ 617 s / 9.7 GB against
+1011 s / 17.1 GB (CCSD 203 s against 640 s, (T) 200 s against 202 s, Cholesky 120 s plus
+integrals 60 s against 128 s; peak in the (T) phase, CCSD phase 8.1 GB); CCSD within 9e-9 Eh,
+(T) within 4e-9 Eh.  The Cholesky tolerance sets
 the integral error: CHOLESKY_TOL = 1e-8 keeps CCSD within ~1e-9 Eh of the exact integrals
 (O2 cc-pVTZ; 1e-6 gave 2.3e-7), so the engines agree to their convergence thresholds.
 Opt-in (OPENEA_CC_ENGINE=SYMCC) until validated on real Route A points.
@@ -194,7 +195,8 @@ def blocked_hamiltonian(spins: dict[str, _Spin], ints: _Integrals):
 
 
 def triples_correction(T: Any, spins: dict[str, _Spin], ints: _Integrals, correlation: float) -> float:
-    """CCpy's CCSD(T) correction (``calc_ccsdpt``) from dense n_v^3 n_o integral blocks."""
+    """CCpy's CCSD(T) correction (``calc_ccsdpt``) from dense n_v^3 n_o integral blocks; the
+    Cholesky vectors are released once the blocks are built (last use)."""
     from ccpy.moments.crcc23 import calc_ccsdpt
     full = {s: {"o": (0, spins[s].no), "v": (spins[s].no, len(spins[s].lab))} for s in "ab"}
     H = SimpleNamespace()
@@ -207,6 +209,10 @@ def triples_correction(T: Any, spins: dict[str, _Spin], ints: _Integrals, correl
         setattr(H, pair, SimpleNamespace(**{
             nm: np.asfortranarray(ints.block(spin[0], spin[1], [full[spin[k]][nm[k]] for k in range(4)],
                                              antisymmetrize=pair != "ab")) for nm in names}))
+    # the dense blocks are built: the Cholesky vectors and their slices are not needed any more
+    ints.drop_cache()
+    for d in spins.values():
+        d.vec = None
     Td = SimpleNamespace(**{k: np.asfortranarray(getattr(T, k).to_dense()) for k in ("a", "b", "aa", "ab", "bb")})
     system = SimpleNamespace(noccupied_alpha=spins["a"].no, nunoccupied_alpha=H.a.vv.shape[0],
                              noccupied_beta=spins["b"].no, nunoccupied_beta=H.b.vv.shape[0], reference_energy=0.0)
@@ -253,17 +259,18 @@ def symcc_ccsd_t(mf: Any, nfrozen: int, *, conv: float = 1.0e-8, max_cycle: int 
 
 
 def symcc_point_memory_mb(nao: int, ncorr_occ: int, group_order: int, nvec_per_ao: float = 11.0) -> float:
-    """Peak estimate of a symcc CCSD(T) point (nmo = nao, nv = nao - ncorr_occ), the largest of
-    three phases: SCF (8-fold AO integrals, released before the Cholesky step); CCSD (pair-
-    packed (vv|vv): same spin nv^4 / 4G per spin, alpha-beta nv^4 / G; the other blocked two-body
+    """Peak estimate of a symcc CCSD(T) point (nmo = nao, nv = nao - ncorr_occ).  Phases: SCF
+    (8-fold AO integrals, released before the Cholesky step); CCSD (pair-packed (vv|vv), upper
+    segment blocks only: ~0.94 nv^4 / G for the three spin cases; the other blocked two-body
     slices; MO Cholesky vectors of both spins, twice while their contiguous slices are cached);
-    (T) (eight dense n_v^3 n_o blocks plus the vectors).  VO aug-cc-pVQZ (nao 220, 7 correlated
-    alpha, C2v): 10.8 GB measured (the Route A PySCF path: 17.1 GB)."""
+    (T) (eight dense n_v^3 n_o blocks, built while the vectors still exist, on top of what the
+    allocator keeps from the CCSD phase, counted as half the blocks).  VO aug-cc-pVQZ (nao 220,
+    7 correlated alpha, C2v): 9.7 GB measured (the Route A PySCF path: 17.1 GB)."""
     nv = max(0, nao - ncorr_occ)
     word = 8 / 1e6
     nao_pair = nao * (nao + 1) // 2
     scf = nao_pair * (nao_pair + 1) / 2 * word
     vectors = 2 * nvec_per_ao * nao * nao * nao * word
-    ccsd = (1.5 * nv ** 4 + 12 * nv ** 3 * ncorr_occ) / group_order * word + 2 * vectors
-    triples = 8 * nv ** 3 * ncorr_occ * word + vectors
-    return max(scf, ccsd, triples)
+    ccsd = (0.94 * nv ** 4 + 12 * nv ** 3 * ncorr_occ) / group_order * word + 2 * vectors
+    blocks = 8 * nv ** 3 * ncorr_occ * word
+    return max(scf, ccsd + 0.5 * blocks, blocks + vectors)

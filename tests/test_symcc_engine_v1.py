@@ -100,7 +100,7 @@ def test_sfx2c_hamiltonian():
 
 def test_memory_estimate_covers_the_measured_aug_cc_pvqz_point():
     est = symcc_point_memory_mb(nao=220, ncorr_occ=7, group_order=4)
-    assert 0.9 * 10800 < est < 1.4 * 10800
+    assert 0.95 * 9660 < est < 1.4 * 9660
 
 
 def test_stage3_point_engines_agree_end_to_end(tmp_path, monkeypatch):
@@ -139,7 +139,7 @@ def test_default_engine_is_pyscf(monkeypatch):
 
 def test_memory_budget_follows_the_engine(monkeypatch):
     """The memory gate reserves the symcc estimate under OPENEA_CC_ENGINE=SYMCC (VO
-    aug-cc-pVQZ C2v: 10.8 GB measured), PySCF's blockwise estimate otherwise (17.1 GB measured)."""
+    aug-cc-pVQZ C2v: 9.7 GB measured), PySCF's blockwise estimate otherwise (17.1 GB measured)."""
     sys.path.insert(0, str(Path(__file__).parent))
     from test_reference_branches_v1 import request as base
     import openea_benchmark.adaptive.stage3_execution as ex
@@ -153,4 +153,4 @@ def test_memory_budget_follows_the_engine(monkeypatch):
     dense = ex.point_memory_budget_mb(req, settings)
     monkeypatch.setenv("OPENEA_CC_ENGINE", "SYMCC")
     blocked = ex.point_memory_budget_mb(req, settings)
-    assert blocked < 0.8 * dense and 0.9 * 10800 < blocked < 1.4 * 10800 and 0.8 * 17100 < dense < 1.6 * 17100
+    assert blocked < 0.8 * dense and 0.95 * 9660 < blocked < 1.5 * 9660 and 0.8 * 17100 < dense < 1.6 * 17100
