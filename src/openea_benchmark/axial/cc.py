@@ -193,6 +193,22 @@ RETRY_ITERATION_FACTOR = 2
 # ENERGY_STABLE_WINDOW iterations E_corr stays within ENERGY_STABLE_TOLERANCE of its last value
 # and the residual is below ENERGY_STABLE_MAX_RESIDUAL.  TbO 4f9 b(3,2): unshifted the residual
 # stalls at 1.2e-6 with E_corr stable to 1e-9; the converged (shifted) E_corr differs by 5e-8 Eh.
+# A converged CC solution whose largest single amplitude exceeds MAX_T1_ACCEPTED is not taken: it
+# is not the solution connected to the reference (another root of the nonlinear CC equations, or
+# a broken-down reference).  UO frozen-f aDZ at 1.90 A (2026-12-05): the shifted retry converged
+# 5f4 determinants with max |t1| 0.68-1.76, one of them 5.6 eV below every other neutral
+# configuration at CCSD(T) while its SCF lies 5.9 eV above; Route A NiO 3Sigma- def2-TZVPPD: a
+# shifted symcc retry landed on a root 0.12 Eh (CCSD) / 0.68 Eh ((T)) away from PySCF's.  Genuine
+# screen points reach 0.24 (TbFe, open 3d partner).
+MAX_T1_ACCEPTED = 0.5
+
+
+def check_singles(method: str, max_t1: float) -> None:
+    if not max_t1 <= MAX_T1_ACCEPTED:
+        raise CCNotConverged(f"{method}: max |t1| {max_t1:.2f} > {MAX_T1_ACCEPTED}: not the solution connected "
+                             "to the reference (spurious root or reference breakdown)")
+
+
 ENERGY_STABLE_WINDOW = 20
 ENERGY_STABLE_TOLERANCE = 1.0e-8
 ENERGY_STABLE_MAX_RESIDUAL = 1.0e-5
@@ -257,6 +273,7 @@ def _run(system, hamiltonian, methods, convergence, max_iterations, diagnostics=
                 diagnostics.setdefault("retried_with_shift", []).append(method)
             if how == "ENERGY_STABLE":
                 diagnostics.setdefault("energy_stable_acceptance", []).append(method)
+        check_singles(method, float(max(np.abs(driver.T.a).max(), np.abs(driver.T.b).max())))
         if diagnostics is not None:
             t = driver.T
             diagnostics[method] = {"max_t1": float(max(np.abs(t.a).max(), np.abs(t.b).max())),
@@ -410,10 +427,11 @@ def symcc_ccsd_t(ints: AxialIntegrals, scf, nelectron: int, nfrozen: int, *, wit
             diagnostics.setdefault("retried_with_shift", []).append("ccsd")
         if how is None:
             raise CCNotConverged(f"ccsd (symcc): no convergence (last E_corr {last:.6f} / {r['correlation']:.6f})")
+    T = r["amplitudes"]
+    max_t1 = float(max(np.abs(T.a.to_dense()).max(), np.abs(T.b.to_dense()).max()))
+    check_singles("ccsd", max_t1)
     if diagnostics is not None:
-        T = r["amplitudes"]
-        diagnostics["ccsd"] = {"max_t1": float(max(np.abs(T.a.to_dense()).max(), np.abs(T.b.to_dense()).max())),
-                               "engine": "SYMCC_M_BLOCKS", "acceptance": how}
+        diagnostics["ccsd"] = {"max_t1": max_t1, "engine": "SYMCC_M_BLOCKS", "acceptance": how}
     out = {"ccsd": float(r["correlation"])}
     if with_t:
         out["ccsd(t)"] = out["ccsd"] + ccsd_t_correction(r["amplitudes"], vec, data, out["ccsd"])

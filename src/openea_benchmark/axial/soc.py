@@ -295,7 +295,11 @@ def _ghf_cc_run(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, c: np
             raise CCNotConverged(f"GCCSD: no convergence (E_corr {first:.6f}; with shift {RETRY_ENERGY_SHIFT} "
                                  f"{mycc.e_corr:.6f})")
         retried = True
-    out = {"ccsd": float(mycc.e_corr), "converged": True, "n_virtual": nmo - nocc, "retried_with_shift": retried}
+    from .cc import check_singles
+    max_t1 = float(np.abs(mycc.t1).max(initial=0.0))
+    check_singles("GCCSD", max_t1)       # spurious root (shifted retry) or broken-down reference
+    out = {"ccsd": float(mycc.e_corr), "converged": True, "n_virtual": nmo - nocc, "retried_with_shift": retried,
+           "max_t1": max_t1}
     if with_t:
         out["ccsd(t)"] = out["ccsd"] + gccsd_t_energy(mycc.t1, mycc.t2, eris)
     return out

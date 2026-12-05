@@ -284,3 +284,25 @@ def test_gccsd_retries_with_shifted_denominators(monkeypatch):
     shifted = ghf_cc(ints, h, g, 2)
     assert shifted["retried_with_shift"] and calls[1] == (0.3, 2 * GCCSD_MAX_CYCLE, 12)
     assert shifted["ccsd(t)"] == pytest.approx(plain["ccsd(t)"], abs=1e-7)
+
+
+@pytest.mark.parametrize("engine", ["ccpy", "symcc"])
+def test_solution_with_large_singles_is_not_accepted(engine, monkeypatch):
+    """A converged CC solution with max |t1| above MAX_T1_ACCEPTED raises CCNotConverged (the
+    point is then CC_NOT_CONVERGED, not COMPLETED): UO 2026-12-05, spurious roots with
+    max |t1| 0.68-1.76 from the shifted retry, one 5.6 eV below all real configurations."""
+    from openea_benchmark.axial import cc as acc
+    if engine == "symcc":
+        pytest.importorskip("symcc")
+    monkeypatch.setenv(acc.ENGINE_ENV, engine)
+    mol = nh("cc-pvdz")
+    ints = axial_integrals(mol, cholesky_tol=1e-8)
+    ref = axial_uhf(ints, X3, minao_density(mol, ints))      # UHF: the m-blocked path takes it under symcc
+    diag = {}
+    e = axial_cc(ints, ref, mol.nelectron, 1, ("ccsd(t)",), diagnostics=diag)
+    key = "ccsd" if engine == "symcc" else "ccsd(t)"          # the dense path files it under the method
+    assert diag[key]["max_t1"] < acc.MAX_T1_ACCEPTED and "ccsd(t)" in e
+    assert (diag[key].get("engine") == "SYMCC_M_BLOCKS") == (engine == "symcc")
+    monkeypatch.setattr(acc, "MAX_T1_ACCEPTED", 0.5 * diag[key]["max_t1"])
+    with pytest.raises(acc.CCNotConverged, match="max \\|t1\\|"):
+        axial_cc(ints, ref, mol.nelectron, 1, ("ccsd(t)",))
