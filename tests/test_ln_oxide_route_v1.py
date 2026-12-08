@@ -835,3 +835,21 @@ def test_failed_cc_cleared_by_accepted_cc_of_the_same_sector():
     still, cleared = rb.failed_cc_by_sector([rejected.label(), alone.label()], rows, recs, "U", "O")
     assert cleared == [{"label": rejected.label(), "sector_represented_by": accepted.label()}]
     assert still == [alone.label()]
+
+
+def test_sector_representative_for_a_sector_whose_cc_failed():
+    """UC 2026-12-08: the kept configuration of a sector fails in the CC while sector mates with a
+    converged SCF were pruned; the lowest of them is sent to the CC as the sector's representative.
+    Sectors with an accepted CC, or without a pruned mate, get none."""
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    failed = LnXConfig((3, 1), (), 1, 0, (2,), (), series="An")
+    mate_low = LnXConfig((3, 2), (), 1, 0, (1,), (), series="An")      # same sector, pruned
+    mate_high = LnXConfig((3, 1, 2), (), 1, 0, (), (), series="An")    # same sector (f in m=2 for d), higher
+    ok = LnXConfig((3, 2, 1), (), 1, 1, (), (), series="An")
+    recs = [(failed, {"status": "CC_NOT_CONVERGED"}), (ok, {"status": "COMPLETED"})]
+    scf = {c.label(): (c, False, e) for c, e in ((failed, -1.0), (mate_low, -0.9), (mate_high, -0.5), (ok, -1.2))}
+    reps = rb.sector_representatives(recs, scf, "U", "O")
+    assert reps == [(mate_low, False)]
+    assert rb.symmetry_sector(mate_low, "O", "U") == rb.symmetry_sector(failed, "O", "U")
+    recs_ok = [(failed, {"status": "CC_NOT_CONVERGED"}), (mate_low, {"status": "COMPLETED"})]
+    assert rb.sector_representatives(recs_ok, scf, "U", "O") == []

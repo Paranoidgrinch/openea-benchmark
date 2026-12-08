@@ -647,6 +647,13 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
             else:
                 pruned.append({"label": c.label(), "scf_gap_in_f_count_ev": (e - e_min) * H2EV})
     recs = list(zip([c for c, _ in kept], _run_points([spec(c, fr) for c, fr in kept], cache, fn)))
+    # a symmetry sector whose kept configurations all fail in the CC gets its lowest converged SCF
+    # configuration that was not sent to the CC as a representative (rule 1 at the CC level needs
+    # an accepted CCSD(T) in the sector; UC 2026-12-08: 5f4 [3,2,1,-1] ... 2S=8 rejected, its sector
+    # mates at SCF +0.54 / +0.99 eV had been pruned)
+    reps = sector_representatives(recs, scf, element, partner)
+    if reps:
+        recs += list(zip([c for c, _ in reps], _run_points([spec(c, fr) for c, fr in reps], cache, fn)))
     ok = [(c, r) for c, r in recs if r["status"] == "COMPLETED"]
     if not ok:
         return {"status": "NO_CONVERGED_CONFIGURATION", "n_screened": len(cfgs), "no_scf": no_scf}
@@ -709,6 +716,22 @@ def unconverged_by_siblings(unconverged, converged, s0: float) -> tuple[list, li
         else:
             blocking.append(c.label())
     return blocking, cleared
+
+
+def sector_representatives(recs: list, scf: Mapping[str, tuple], element: str, partner: str) -> list:
+    """(configuration, frozen f) of the lowest converged SCF configuration not yet sent to the CC,
+    for every symmetry sector in which every configuration sent to the CC failed."""
+    sector = lambda c: symmetry_sector(c, partner, element)
+    done = {c.label() for c, _ in recs}
+    accepted_sectors = {sector(c) for c, r in recs if r.get("status") == "COMPLETED"}
+    need = {sector(c) for c, r in recs if r.get("status") != "COMPLETED"} - accepted_sectors
+    reps = []
+    for sec in sorted(need, key=str):
+        mates = sorted(((e, c.label(), c, freeze) for c, freeze, e in scf.values()
+                        if c.label() not in done and sector(c) == sec), key=lambda t: (t[0], t[1]))
+        if mates:
+            reps.append((mates[0][2], mates[0][3]))
+    return reps
 
 
 def failed_cc_by_sector(blocking: list, rows: list, recs: list, element: str, partner: str) -> tuple[list, list]:
