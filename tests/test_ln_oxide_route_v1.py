@@ -816,3 +816,22 @@ def test_final_verdict_warns_about_configurations_excluded_without_converged_scf
                  {"label": "5f1[a0] 7s2 6d1[a0] ML=0 2S=2", "stalled_scf_gap_ev": 7.14}]}}}}
     v = rb.final_verdict(route)
     assert any("without a converged SCF" in w and "+7.1 eV" in w for w in v["warnings"])
+
+
+def test_failed_cc_cleared_by_accepted_cc_of_the_same_sector():
+    """UO 2026-12-08: 5f2 [3,1] 7s 6d(m=2) converges in the SCF but its CCSD is rejected (max |t1|
+    0.78); the f <-> d swapped 5f2 [3,2] 7s 6d(m=1) of the same symmetry sector has an accepted
+    CCSD(T) and represents the sector.  A failed CC without an accepted sector-mate keeps blocking."""
+    from dataclasses import asdict
+    from openea_benchmark.axial.ln_diatomic import LnXConfig
+    rejected = LnXConfig((3, 1), (), 1, 0, (2,), (), series="An")
+    accepted = LnXConfig((3, 2), (), 1, 0, (1,), (), series="An")
+    alone = LnXConfig((3, 1), (), 1, 1, (2,), (), series="An")       # other sector, no accepted mate
+    assert rb.symmetry_sector(rejected, "O", "U") == rb.symmetry_sector(accepted, "O", "U")
+    rows = [{"label": rejected.label(), "status": "CC_NOT_CONVERGED"},
+            {"label": accepted.label(), "status": "COMPLETED"},
+            {"label": alone.label(), "status": "CC_NOT_CONVERGED"}]
+    recs = [(rejected, {}), (accepted, {}), (alone, {})]
+    still, cleared = rb.failed_cc_by_sector([rejected.label(), alone.label()], rows, recs, "U", "O")
+    assert cleared == [{"label": rejected.label(), "sector_represented_by": accepted.label()}]
+    assert still == [alone.label()]

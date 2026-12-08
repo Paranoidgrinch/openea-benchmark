@@ -665,6 +665,7 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
         rows.append(row)
     blocking = [row["label"] for row in rows if row["status"] != "COMPLETED"
                 and (row.get("scf_gap_ev") is None or row["scf_gap_ev"] < UNCONVERGED_SCF_MARGIN_EV)]
+    blocking, by_sector_cc = failed_cc_by_sector(blocking, rows, recs, element, partner)
     unconverged = [c for c in cfgs if c.label() not in scf]
     no_scf_blocking, cleared = unconverged_by_siblings(unconverged, [(c, e) for c, _, e in scf.values()], s0)
     still = [c for c in unconverged if c.label() in set(no_scf_blocking)]
@@ -676,7 +677,8 @@ def screen_charge(element: str, charge: int, cache: Path, fn, partner: str = "O"
     return {"status": "BLOCKED_UNCONVERGED" if blocking else "SCREENED", "rows": rows,
             "candidates": candidates, "blocking": blocking, "n_screened": len(cfgs),
             "pruned_by_scf": pruned, "r_screen": r_screen, "no_scf": no_scf, "cleared_by_siblings": cleared,
-            "cleared_by_sector": by_sector, "cleared_without_converged_scf": by_stall}
+            "cleared_by_sector": by_sector, "cleared_by_sector_cc": by_sector_cc,
+            "cleared_without_converged_scf": by_stall}
 
 
 def screen_group(c) -> tuple:
@@ -707,6 +709,29 @@ def unconverged_by_siblings(unconverged, converged, s0: float) -> tuple[list, li
         else:
             blocking.append(c.label())
     return blocking, cleared
+
+
+def failed_cc_by_sector(blocking: list, rows: list, recs: list, element: str, partner: str) -> tuple[list, list]:
+    """Rule 1 one level up, for configurations whose SCF converged but whose CCSD did not
+    (CC_NOT_CONVERGED, the max |t1| rejection included): a configuration of the same symmetry
+    sector with an accepted CCSD(T) represents the sector, so the failed one does not block.
+    UO 2026-12-08: 5f2 [3,1] 7s 6d(m=2) and 5f2 [3,1] 7s2 6d(m=2) converge in the SCF but their
+    CCSD turns them (max |t1| 0.78 / 0.63) towards the f <-> d swapped 5f2 [3,2] ... 6d(m=1)
+    solution of the same block occupation, which is a candidate."""
+    configs = {c.label(): c for c, _ in recs}
+    accepted = {}
+    for row in rows:
+        if row["status"] == "COMPLETED" and row["label"] in configs:
+            accepted.setdefault(symmetry_sector(configs[row["label"]], partner, element), row["label"])
+    still, cleared = [], []
+    for label in blocking:
+        c = configs.get(label)
+        rep = None if c is None else accepted.get(symmetry_sector(c, partner, element))
+        if rep is not None and rep != label:
+            cleared.append({"label": label, "sector_represented_by": rep})
+        else:
+            still.append(label)
+    return still, cleared
 
 
 def symmetry_sector(c, partner: str, element: str) -> tuple:
@@ -976,7 +1001,8 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
                     "reason": f"screen: {out['screen'].get('blocking') or out['screen']['status']}"}
         if stop_after == "screen":
             return {**out, "status": "STOPPED"}
-        print(f"[ROUTE B] {element}{partner} {role}: lowest Omega, aTZ minimum", flush=True)
+        print(f"[ROUTE B] {element}{partner} {role}: " + ("SO ranking" if stop_after == "so" else "lowest Omega, aTZ minimum"),
+              flush=True)
         out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses, partner,
                                          so_only=stop_after == "so")
         if stop_after == "so":
