@@ -122,6 +122,19 @@ WALK_STEP_ANGSTROM = 0.02
 WALK_STEP_WEAK_ANGSTROM = 0.05     # dispersion-bound pairs (``bound_screen_distance`` "weak"): flat wells
 WEAK_SHIFT_ANGSTROM = 0.3          # CCSD(T) minimum this far from the SCF one: weakly bound
 WALK_MAX_STEPS = 30
+CHARGES = (("neutral", 0), ("anion", -1))
+MAX_SCREEN_CONFIGURATIONS = 500
+# Screen budget per charge (2026-12-08).  A pair computed 6-12 screen points per hour on its 4
+# point workers (coverage sweep).  The pairs screened so far had 56-348 configurations per charge
+# (TbO 56 / 110, TbF 110 / 211, UO 211 / 282, PuO 267 / 178, UC 292 / 348, aufbau partners 56-184);
+# the pairs with two open shells 821-2691 (TbW 821 / 1053, TbFe 951 / 1277, DyTb 2204 / 2691:
+# weeks of screen).  A larger screen is not started: UNRESOLVED (SCREEN_TOO_LARGE) at once.
+# Nothing is dropped from a screen that runs.  0 / None: no limit (--route-b-max-configurations).
+SCREEN_ESTIMATE_SLACK = 2.0
+# Aufbau / open-shell partners: before the scouts at the screen distance, the configurations of the
+# first scout times the scouts of the charge estimate the screen.  The estimate was up to 2x too
+# high (TbPb, TbHg) and up to 2.4x too low (UFr, DyTb), so it stops a pair only beyond 2x the budget
+# (TbFe 1512, DyTb 1120: no scouts, no scan); the scouted configurations are then counted exactly.
 SO_VIRTUAL_CUTOFF_HARTREE = 5.0
 Q_ALLOWANCE_MIN_EV = 0.02
 # Memory of one axial point (``point_memory_mb``): CCpy keeps three dense n^4 integral arrays
@@ -958,19 +971,28 @@ def assemble(neutral: Mapping[str, Any], anion: Mapping[str, Any], sel_n: Mappin
 def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec], dict] = compute_point,
                 partner: str = "O", scout_fn=None, stop_after: str | None = None) -> dict:
     """The whole route for one Ln-X pair; writes route_b.json and returns the record.
-    ``stop_after`` "screen" / "so" (coverage sweeps): both charges stop after the configuration
-    screen / after the SO ranking of its candidates, before the aTZ walk (status
-    STOPPED_AFTER_SCREEN / _SO, or UNRESOLVED with the reason)."""
+
+    Fail fast (2026-12-08): the two charges run side by side but in phases (screen, SO ranking,
+    aTZ selection, R_e energies); a phase starts only when both charges have passed the one
+    before, so a charge that cannot be resolved stops the other before its expensive points
+    (TbF 2026-12-08 computed the anion's aQZ / CV / SO points, 8.3 h and 63 GB for the aQZ
+    alone, while the neutral screen was blocked).  A screen larger than
+    MAX_SCREEN_CONFIGURATIONS per charge is not started (UNRESOLVED, SCREEN_TOO_LARGE).
+    ``stop_after`` "screen" / "so" (coverage sweeps): stop after the configuration screen /
+    after the SO ranking of the candidates, before the aTZ walk (status STOPPED_AFTER_SCREEN /
+    _SO, or UNRESOLVED with the reason)."""
     if stop_after not in (None, "screen", "so"):
         raise ValueError(f"stop_after {stop_after!r}: None, 'screen' or 'so'")
     from pyscf.data.elements import COMMON_ISOTOPE_MASSES, charge as z_of
     output_dir = Path(output_dir)
     cache = output_dir / "points"
     masses = (COMMON_ISOTOPE_MASSES[z_of(element)], COMMON_ISOTOPE_MASSES[z_of(partner)])   # most abundant isotopes
+    limit = MAX_SCREEN_CONFIGURATIONS or None
     record: dict[str, Any] = {"stage": "ROUTE_B_AXIAL_LN_DIATOMIC", "element": element, "partner": partner,
                               "policy": {"r_screen_angstrom": R_SCREEN_ANGSTROM, "screen_window_ev": SCREEN_WINDOW_EV,
                                          "competitor_recheck_ev": COMPETITOR_RECHECK_EV,
-                                         "unconverged_scf_margin_ev": UNCONVERGED_SCF_MARGIN_EV},
+                                         "unconverged_scf_margin_ev": UNCONVERGED_SCF_MARGIN_EV,
+                                         "max_screen_configurations": limit},
                               "validation_metadata_used_in_computation": False}
 
     def done(**fields):
@@ -979,9 +1001,19 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         (output_dir / "route_b.json").write_text(json.dumps(record, indent=1, default=float))
         return record
 
+    def too_large(counts: Mapping[str, int], what: str, bound: float | None) -> dict | None:
+        """The finished record (UNRESOLVED) if a charge's screen exceeds ``bound``, else None."""
+        record.setdefault("screen_size", {})[what] = dict(counts)
+        if bound is None or max(counts.values()) <= bound:
+            return None
+        sizes = " / ".join(f"{role} {n}" for role, n in counts.items())
+        print(f"[ROUTE B] {element}{partner}: screen too large ({what} {sizes} configurations)", flush=True)
+        return done(status="UNRESOLVED", reason=f"SCREEN_TOO_LARGE: {what} configurations {sizes} exceed "
+                    f"{bound:g} per charge (screen budget {limit}); not started")
+
     model = partner_model(partner)
     record["partner_model"] = model
-    scouts: list = []
+    cfgs: dict[str, list] = {}
     if model in ("aufbau", "open_shell"):
         r_cov = covalent_distance(element, partner)
         print(f"[ROUTE B] {element}{partner}: aufbau scout at R_cov = {r_cov:.2f} A", flush=True)
@@ -993,11 +1025,22 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
         ref = scout_reference(element, partner, first)
         if ref is None:
             return done(status="UNRESOLVED", reason=f"aufbau scout at R_cov failed: {first}")
+        # estimate before the scouts: configurations of the first scout x scouts of the charge
+        variants = 2 * len(mid) if model == "open_shell" else 1
+        n_first = len(scout_configurations(element, partner, 0, first))
+        stop = too_large({role: n_first * variants * len(scout_f_counts(element, partner, q)) for role, q in CHARGES},
+                         "estimated", None if limit is None else SCREEN_ESTIMATE_SLACK * limit)
+        if stop:
+            return stop
         grid = tuple(round(r_cov + 0.1 * i, 2) for i in range(-round(SCAN_HALF_WIDTH_ANGSTROM / 0.1),
                                                               round(SCAN_HALF_WIDTH_ANGSTROM / 0.1) + 1))
         print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan of {ref.label()})", flush=True)
         scan = bound_screen_distance(element, partner, cache, point_fn, ref=ref, grid=grid)
     else:
+        cfgs = {role: screen_candidates(element, q, partner) for role, q in CHARGES}
+        stop = too_large({role: len(c) for role, c in cfgs.items()}, "counted", limit)
+        if stop:
+            return stop
         print(f"[ROUTE B] {element}{partner}: screen distance (frozen-f aDZ SCF scan)", flush=True)
         scan = bound_screen_distance(element, partner, cache, point_fn)
     record["screen_distance"] = scan
@@ -1010,57 +1053,77 @@ def run_route_b(*, element: str, output_dir: Path, point_fn: Callable[[PointSpec
                          "selected": (sec.get("selected") or {}).get("label"),
                          "e_scf": (sec.get("selected") or {}).get("e_scf")} for sec in rec.get("sectors", ())]}
             for rec in scouts]
+        cfgs = {role: scout_configurations(element, partner, q, scouts) for role, q in CHARGES}
+        stop = too_large({role: len(c) for role, c in cfgs.items()}, "counted", limit)
+        if stop:
+            return stop
 
-    def chain(role: str, q: int) -> dict:
-        """Screen, selection and R_e energies of one charge (the two charges run side by side)."""
+    def unresolved(out: dict, reason: str) -> None:
+        out.update(status="UNRESOLVED", reason=reason)
+
+    def screen_step(role: str, q: int, out: dict) -> None:
         print(f"[ROUTE B] {element}{partner} {role}: configuration screen at R = {r_screen:.2f} A", flush=True)
-        cfgs = scout_configurations(element, partner, q, scouts) if model in ("aufbau", "open_shell") else None
-        if cfgs is not None and not cfgs:
-            return {"status": "UNRESOLVED", "reason": f"aufbau scout: no configuration for charge {q}"}
-        out = {"screen": screen_charge(element, q, cache, point_fn, partner, r_screen, cfgs=cfgs)}
+        if not cfgs[role]:
+            return unresolved(out, f"no configuration for charge {q}")
+        out["screen"] = screen_charge(element, q, cache, point_fn, partner, r_screen, cfgs=cfgs[role])
         out["screen"]["walk_step"] = WALK_STEP_WEAK_ANGSTROM if scan.get("weak") else WALK_STEP_ANGSTROM
         if out["screen"]["status"] != "SCREENED":
-            return {**out, "status": "UNRESOLVED",
-                    "reason": f"screen: {out['screen'].get('blocking') or out['screen']['status']}"}
-        if stop_after == "screen":
-            return {**out, "status": "STOPPED"}
-        print(f"[ROUTE B] {element}{partner} {role}: " + ("SO ranking" if stop_after == "so" else "lowest Omega, aTZ minimum"),
-              flush=True)
-        out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses, partner,
-                                         so_only=stop_after == "so")
-        if stop_after == "so":
-            ok = out["selection"]["status"] == "SO_RANKED"
-            return {**out, "status": "STOPPED" if ok else "UNRESOLVED",
-                    **({} if ok else {"reason": f"selection: {out['selection']['status']}"})}
+            unresolved(out, f"screen: {out['screen'].get('blocking') or out['screen']['status']}")
+
+    def so_step(role: str, q: int, out: dict) -> None:
+        print(f"[ROUTE B] {element}{partner} {role}: SO ranking", flush=True)
+        out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses, partner, so_only=True)
+        if out["selection"]["status"] != "SO_RANKED":
+            unresolved(out, f"selection: {out['selection']['status']}")
+
+    def select_step(role: str, q: int, out: dict) -> None:   # the SO points come from the cache
+        print(f"[ROUTE B] {element}{partner} {role}: lowest Omega, aTZ minimum", flush=True)
+        out["selection"] = select_charge(element, q, out["screen"], cache, point_fn, masses, partner)
         if out["selection"]["status"] != "SELECTED":
-            return {**out, "status": "UNRESOLVED", "reason": f"selection: {out['selection']['status']}"}
+            unresolved(out, f"selection: {out['selection']['status']}")
+
+    def state_step(role: str, q: int, out: dict) -> None:
         sel = out["selection"]
         print(f"[ROUTE B] {element}{partner} {role}: {sel['selected']['label']} at R_e {sel['minimum']['r_e']:.4f} A "
               f"(aQZ, Delta_T, Delta_CV, Delta_SO)", flush=True)
         out["state"] = state_energies(element, sel["selected"], sel["minimum"]["r_e"], cache, point_fn, partner)
         if out["state"]["status"] != "COMPLETED":
-            return {**out, "status": "UNRESOLVED", "reason": f"R_e points: {out['state']}"}
-        return {**out, "status": "COMPLETED"}
+            unresolved(out, f"R_e points: {out['state']}")
+        else:
+            out["status"] = "COMPLETED"
 
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = {role: pool.submit(chain, role, q) for role, q in (("neutral", 0), ("anion", -1))}
-        chains = {}
-        for role, f in futures.items():
-            try:
-                chains[role] = f.result()
-            except Exception as exc:  # noqa: BLE001 - a crash in one charge's chain: fail closed, recorded
-                import traceback
-                chains[role] = {"status": "UNRESOLVED", "reason": f"error: {type(exc).__name__}: {exc}"[:400],
-                                "traceback": traceback.format_exc()[-2000:]}
+    chains: dict[str, dict] = {role: {} for role, _ in CHARGES}
     record["charges"] = chains
+
+    def phase(name: str, step) -> list[str]:
+        """``step`` for both charges side by side; the roles that ended UNRESOLVED (a crash in
+        one charge is recorded, fail closed); the other charge is then not continued."""
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {role: pool.submit(step, role, q, chains[role]) for role, q in CHARGES}
+            for role, f in futures.items():
+                try:
+                    f.result()
+                except Exception as exc:  # noqa: BLE001 - recorded, the route fails closed
+                    import traceback
+                    chains[role].update(status="UNRESOLVED", reason=f"error: {type(exc).__name__}: {exc}"[:400],
+                                        traceback=traceback.format_exc()[-2000:])
+        failed = [role for role, c in chains.items() if c.get("status") == "UNRESOLVED"]
+        for role, c in chains.items():
+            if failed and role not in failed:
+                c.update(status="NOT_CONTINUED", reason=f"stopped after the {name}: {' and '.join(failed)} unresolved")
+        return failed
+
+    steps = [("screen", screen_step), ("SO ranking", so_step), ("aTZ selection", select_step),
+             ("R_e energies", state_step)]
+    for name, step in steps[:{"screen": 1, "so": 2, None: len(steps)}[stop_after]]:
+        failed = phase(name, step)
+        if failed:
+            return done(status="UNRESOLVED", reason="; ".join(f"{role} {chains[role]['reason']}" for role in failed))
     if stop_after:
-        failed = {role: c.get("reason") for role, c in chains.items() if c["status"] != "STOPPED"}
-        return done(status=f"STOPPED_AFTER_{stop_after.upper()}" if not failed else "UNRESOLVED",
-                    **({"reason": "; ".join(f"{role} {r}" for role, r in failed.items())} if failed else {}))
-    open_ = {role: c["reason"] for role, c in chains.items() if c["status"] != "COMPLETED"}
-    if open_:
-        return done(status="UNRESOLVED", reason="; ".join(f"{role} {r}" for role, r in open_.items()))
+        for c in chains.values():
+            c["status"] = "STOPPED"
+        return done(status=f"STOPPED_AFTER_{stop_after.upper()}")
     result = assemble(chains["neutral"]["state"], chains["anion"]["state"],
                       chains["neutral"]["selection"], chains["anion"]["selection"])
     return done(status="CLEARED", **result)

@@ -364,6 +364,11 @@ def build_parser() -> argparse.ArgumentParser:
              "CCSD(T) (default 4 / 2; coverage sweeps: 1)",
     )
     parser.add_argument(
+        "--route-b-max-configurations", type=int, default=None,
+        help="Route B: screen budget, configurations per charge (default 500); a larger screen is not "
+             "started (UNRESOLVED, SCREEN_TOO_LARGE); 0 = no limit",
+    )
+    parser.add_argument(
         "--no-open-pec-extension", action="store_true",
         help="Skip the D09 EXTEND_OPEN_PEC continuation scans and DFT fragment asymptotes",
     )
@@ -425,6 +430,8 @@ def _run_symmetry_auto(args) -> int:
         stop = args.route_b_stop_after or ("screen" if args.no_electronic_ea else None)
         if args.route_b_screen_keep is not None:
             route_b.SCREEN_KEEP_PER_F = route_b.SCREEN_KEEP_PER_SECTOR = max(1, args.route_b_screen_keep)
+        if args.route_b_max_configurations is not None:
+            route_b.MAX_SCREEN_CONFIGURATIONS = max(0, args.route_b_max_configurations)
         print(f"[SYMMETRY AUTO] route B (axial determinants) for {atom_a}{atom_b}"
               + (f", stop after {stop}" if stop else ""), flush=True)
         route = run_route_b(element=pair[0], partner=pair[1], output_dir=system_dir / "route_b", stop_after=stop)

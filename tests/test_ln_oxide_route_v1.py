@@ -435,6 +435,33 @@ def test_open_shell_partner_route_end_to_end_with_fake_points(tmp_path):
     assert any("_p7+_" in n for n in names) and any("_p7-_" in n for n in names)
 
 
+def test_open_shell_screen_budget_from_the_first_scout_and_after_the_scouts(tmp_path, monkeypatch):
+    """Two open shells: the first scout's configurations x the scouts of a charge estimate the
+    screen; beyond twice the budget nothing else is computed (no scan, no scouts); within it the
+    scouted configurations are counted and a screen beyond the budget is not started."""
+    scouted, points = [], []
+
+    def scout(*a, **kw):
+        scouted.append(a)
+        return fake_scout_open(*a, **kw)
+    rec = rb.run_route_b(element="Tb", partner="Fe", output_dir=tmp_path / "est", point_fn=fake_point_open,
+                         scout_fn=scout)
+    est = rec["screen_size"]["counted"]
+    monkeypatch.setattr(rb, "MAX_SCREEN_CONFIGURATIONS", 1)
+    scouted.clear()
+    rec = rb.run_route_b(element="Tb", partner="Fe", output_dir=tmp_path / "a", scout_fn=scout,
+                         point_fn=lambda s: points.append(s) or fake_point_open(s))
+    assert rec["reason"].startswith("SCREEN_TOO_LARGE: estimated") and len(scouted) == 1 and not points
+    first = rec["screen_size"]["estimated"]
+    monkeypatch.setattr(rb, "MAX_SCREEN_CONFIGURATIONS", int(max(first.values()) / 2) + 1)   # estimate passes
+    if max(est.values()) > rb.MAX_SCREEN_CONFIGURATIONS:
+        rec = rb.run_route_b(element="Tb", partner="Fe", output_dir=tmp_path / "b", scout_fn=scout,
+                             point_fn=lambda s: points.append(s) or fake_point_open(s))
+        assert rec["reason"].startswith("SCREEN_TOO_LARGE: counted") and len(scouted) > 1
+        assert "screen_distance" in rec and "charges" not in rec      # scan and scouts, no screen point
+        assert len({json.dumps(s.config, sort_keys=True) for s in points}) == 1   # only the scan reference
+
+
 def test_metal_ion_spin_excludes_rest_and_partner_shell():
     """The metal ion of a rest / two-shell configuration has only its own f (s, d) spin (TbLi f9
     v[0:2/1]: Tb2+ 4f9 2S=5, not the molecule's 2S=6, which PySCF refused for 63 electrons)."""
@@ -681,7 +708,42 @@ def test_route_b_fails_closed_when_a_charge_chain_or_the_walk_fails(tmp_path):
         return fake_point(spec)
     rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "c", point_fn=anion_crashes)
     assert rec["status"] == "UNRESOLVED" and "anion error: KeyError" in rec["reason"]
-    assert rec["charges"]["neutral"]["status"] == "COMPLETED"
+    # fail fast: the neutral charge stops after its screen (it used to run to its R_e energies)
+    assert rec["charges"]["neutral"]["status"] == "NOT_CONTINUED" and "selection" not in rec["charges"]["neutral"]
+
+
+def test_route_b_does_not_continue_a_charge_when_the_other_screen_fails(tmp_path):
+    """Phases: no SO, aTZ or aQZ point for either charge once one screen is unresolved
+    (TbF 2026-12-08 computed the anion's whole R_e stage with the neutral screen blocked)."""
+    calls = []
+
+    def anion_cc_fails(spec):
+        calls.append(spec)
+        cfg = LnConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in spec.config.items()})
+        if cfg.nf + cfg.ns + cfg.nd == 65 - 54 - 1 and spec.methods and spec.basis == "D":
+            return {"spec": {**spec.__dict__, "methods": list(spec.methods)}, "status": "CC_NOT_CONVERGED",
+                    "e_scf": fake_energy(spec) + 0.5, "scf_converged": True, "correlation": {}, "f_purity": {},
+                    "scf_model": "free"}
+        return fake_point(spec)
+    rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "rb", point_fn=anion_cc_fails)
+    assert rec["status"] == "UNRESOLVED" and rec["reason"].startswith("anion screen:")
+    assert rec["charges"]["neutral"]["screen"]["status"] == "SCREENED"
+    assert rec["charges"]["neutral"]["status"] == "NOT_CONTINUED"
+    assert "after the screen: anion unresolved" in rec["charges"]["neutral"]["reason"]
+    assert not any(s.so or s.basis != "D" for s in calls)
+
+
+def test_screen_beyond_the_budget_is_not_started(tmp_path, monkeypatch):
+    """TbO has 56 / 110 configurations: a budget of 100 stops the route before any point."""
+    calls = []
+    monkeypatch.setattr(rb, "MAX_SCREEN_CONFIGURATIONS", 100)
+    rec = rb.run_route_b(element="Tb", output_dir=tmp_path / "rb", point_fn=lambda s: calls.append(s) or fake_point(s))
+    assert rec["status"] == "UNRESOLVED" and rec["reason"].startswith("SCREEN_TOO_LARGE: counted")
+    assert rec["screen_size"]["counted"] == {"neutral": 56, "anion": 110} and not calls
+    assert json.loads((tmp_path / "rb" / "route_b.json").read_text())["status"] == "UNRESOLVED"
+    assert rb.final_verdict(rec)["outcome"] == "UNRESOLVED"
+    monkeypatch.setattr(rb, "MAX_SCREEN_CONFIGURATIONS", 0)       # 0: no limit
+    assert rb.run_route_b(element="Tb", output_dir=tmp_path / "nolimit", point_fn=fake_point)["status"] == "CLEARED"
 
 
 def test_route_b_stops_after_the_so_ranking_for_sweeps(tmp_path):
@@ -711,6 +773,7 @@ def test_workflow_route_b_stop_options_for_coverage_sweeps(tmp_path, monkeypatch
     monkeypatch.setattr(rb, "run_route_b", fake_run)
     monkeypatch.setattr(rb, "SCREEN_KEEP_PER_F", rb.SCREEN_KEEP_PER_F)
     monkeypatch.setattr(rb, "SCREEN_KEEP_PER_SECTOR", rb.SCREEN_KEEP_PER_SECTOR)
+    monkeypatch.setattr(rb, "MAX_SCREEN_CONFIGURATIONS", rb.MAX_SCREEN_CONFIGURATIONS)
     assert workflow.main(["--atoms", "Xe", "Tb", "--output", str(tmp_path), "--no-electronic-ea"]) == 0
     assert seen[-1] == ("Tb", "Xe", "screen", 4, 2)
     assert workflow.main(["--atoms", "Tb", "W", "--output", str(tmp_path), "--no-electronic-ea",
@@ -718,6 +781,9 @@ def test_workflow_route_b_stop_options_for_coverage_sweeps(tmp_path, monkeypatch
     assert seen[-1] == ("Tb", "W", "so", 1, 1)
     verdict = json.loads((tmp_path / "TbW" / "final_verdict.json").read_text())
     assert verdict["outcome"] == "STOPPED_AFTER_SO" and verdict["stop_after"] == "so"
+    assert workflow.main(["--atoms", "Tb", "O", "--output", str(tmp_path), "--no-electronic-ea",
+                          "--route-b-max-configurations", "0"]) == 0
+    assert rb.MAX_SCREEN_CONFIGURATIONS == 0
 
 
 def test_merged_reference_of_two_open_shells_is_orthonormal_per_block():
