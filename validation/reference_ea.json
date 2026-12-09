@@ -1,0 +1,19 @@
+{
+ "_doc": "Reference electron affinities for verification only (never used in a computation). Every entry needs its source. ea_ev: adiabatic EA0; unbound: true where no bound anion exists.",
+ "molecules": {
+  "UH": {"ea_ev": 0.462, "uncertainty_ev": 0.013, "source": "anion PES, de Melo et al. (Bowen / Dixon), osti.gov/pages/servlets/purl/1909831"},
+  "UO": {"ea_ev": 1.1407, "uncertainty_ev": 0.0007, "source": "Czekner, Lopez, Wang, J. Chem. Phys. 141, 244302 (2014)"},
+  "OH": {"ea_ev": 1.828, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "CN": {"ea_ev": 3.862, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "NO": {"ea_ev": 0.026, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "OO": {"ea_ev": 0.448, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "MgH": {"ea_ev": 0.90, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "SiC": {"ea_ev": 2.396, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "CC": {"ea_ev": 3.269, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "AlO": {"ea_ev": 2.60, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "ClO": {"ea_ev": 2.276, "uncertainty_ev": null, "source": "project table scripts/openea_mr_ea_validation.py (measured EA)"},
+  "BrO": {"ea_ev": 2.353, "uncertainty_ev": null, "source": "project verify notes 2026-12-01 (measured EA; original citation to be added)"},
+  "CO": {"unbound": true, "source": "no bound CO- (2Pi shape resonance near 1.5 eV)"},
+  "NN": {"unbound": true, "source": "no bound N2- (2Pig shape resonance near 2.3 eV)"}
+ }
+}

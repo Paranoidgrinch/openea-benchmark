@@ -1,0 +1,20 @@
+{
+ "_doc": "Status of the method chain per coverage class (openea_benchmark.coverage). VALIDATED only when the chain reproduces references for representatives of the class; edit with the evidence.",
+ "A_light_main": {"status": "VALIDATED", "since": "2026-12-01",
+   "evidence": "verify_v1/v2 (Route A): EA within error bars for CN, OH, MgH, SiC, BO, CH, LiCl, NH, PO, SH, SiH, BrO (2.373 vs 2.353), O2, AlO, LiH; CO / HCl UNBOUND. Not covered: multireference-only competitors (C2, S2: UNRESOLVED)."},
+ "A_heavy_main": {"status": "IMPLEMENTED", "since": "2026-12-04",
+   "evidence": "X2C + ANO-RCC route, SO layer; IO, PbO (UNRESOLVED), BiH, TlH, XeF, CsAu, RaO, AcO, ThF run to Stage 3; no verified EA yet."},
+ "A_TM": {"status": "IMPLEMENTED", "since": "2026-11",
+   "evidence": "FeO, NiO, VO, ScO, CoO, LaO UNRESOLVED (multireference competitors, competitor margins); literature uses icMRCI+Q / CASPT2 for the state manifold."},
+ "A_TM_TM": {"status": "IMPLEMENTED", "since": "2026-11",
+   "evidence": "Cu2, Ag2, Au2 runs unfinished (multistate SOC); Cr2 (v2) not resolved."},
+ "A_noble": {"status": "IMPLEMENTED", "since": "2026-12-04",
+   "evidence": "ArH, XeF to Stage 3; He pairs need a no-bound-level verdict."},
+ "B_ionic": {"status": "IMPLEMENTED", "since": "2026-12-02",
+   "evidence": "TbO EA 1.193 eV [1.155, 1.231] (no experimental reference checked); TbF / PuO screens blocked (multireference determinants); UO SO convergence fixed 68bd105, run UO_6 pending. Planned: SO-CASPT2 manifold + CCSD(T) for the spin-free parent (literature recipe, UH test 2026-12-09)."},
+ "B_aufbau": {"status": "IMPLEMENTED", "since": "2026-12-03",
+   "evidence": "coverage sweep screens: TbAu clean; TbC, TbCs, TbXe blocked; TbHg SO failed; no EA yet."},
+ "B_two_open_shells": {"status": "MISSING", "since": "2026-12-08",
+   "evidence": "determinant screen too large (TbFe 951/1277, DyTb 2204/2691 per charge, SCREEN_TOO_LARGE); needs a manifold method (RASSCF / DMRG + SO)."},
+ "unsupported": {"status": "MISSING", "evidence": "no basis / route"}
+}
