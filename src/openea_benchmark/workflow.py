@@ -364,6 +364,11 @@ def build_parser() -> argparse.ArgumentParser:
              "CCSD(T) (default 4 / 2; coverage sweeps: 1)",
     )
     parser.add_argument(
+        "--no-run-watch", action="store_true",
+        help="do not start the diagnostic companion process (run_watch: resource / stage timeline, "
+             "alerts, summary in <system>/watch/); OPENEA_RUN_WATCH=0 does the same",
+    )
+    parser.add_argument(
         "--route-b-max-configurations", type=int, default=None,
         help="Route B: screen budget, configurations per charge (default 500); a larger screen is not "
              "started (UNRESOLVED, SCREEN_TOO_LARGE); 0 = no limit",
@@ -420,6 +425,10 @@ def _run_symmetry_auto(args) -> int:
                          mem_reserve_mb=(DEFAULT_TASK_RESERVE_MB if args.mem_reserve_mb is None
                                          else args.mem_reserve_mb))
     system_dir = args.output / f"{atom_a}{atom_b}"
+    if not args.no_run_watch:
+        # diagnostic companion: resource / stage timeline, alerts and a summary (run_watch.py)
+        from .run_watch import start as start_run_watch
+        start_run_watch(system_dir, args.core_slots_dir)
     pair = route_b_pair(atom_a, atom_b)
     if pair is not None and not args.auto_dry_run:
         # Route B: lanthanide or actinide with an open f shell and any partner up to Lr, axial
@@ -526,4 +535,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from .run_watch import record_exit
+    try:
+        code = main()
+    except BaseException as exc:  # recorded for the run's watcher summary, then re-raised
+        record_exit(getattr(exc, "code", 1) if isinstance(exc, SystemExit) else 1, f"{type(exc).__name__}: {exc}"[:300])
+        raise
+    record_exit(code)
+    raise SystemExit(code)
