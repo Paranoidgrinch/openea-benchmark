@@ -919,3 +919,13 @@ def test_sector_representative_for_a_sector_whose_cc_failed():
     assert rb.symmetry_sector(mate_low, "O", "U") == rb.symmetry_sector(failed, "O", "U")
     recs_ok = [(failed, {"status": "CC_NOT_CONVERGED"}), (mate_low, {"status": "COMPLETED"})]
     assert rb.sector_representatives(recs_ok, scf, "U", "O") == []
+
+
+def test_ghf_failures_from_before_the_energy_stable_rule_are_recomputed():
+    """SO records that failed in the GHF before the energy-stable criterion (no ``ghf_rule``) are
+    stale (UO 2026-12-09: both charges SO_FAILED); failures under the rule are reused."""
+    assert rb.stale({"status": "GHF_so_NOT_CONVERGED"})
+    assert rb.stale({"status": "GHF_sf_NOT_CONVERGED"})
+    assert not rb.stale({"status": "GHF_so_NOT_CONVERGED", "ghf_rule": "energy_stable"})
+    assert not rb.stale({"status": "COMPLETED", "delta_so_hartree": -0.002})
+    assert rb.stale({"status": "SCF_NOT_CONVERGED"}) and not rb.stale({"status": "SCF_NOT_CONVERGED", "scf_solver": "SGM"})

@@ -302,7 +302,11 @@ def _compute_point(spec: PointSpec) -> dict:
         rec = {"status": "COMPLETED" if so.get("status") == "COMPLETED" else so.get("status", "FAILED"),
                "delta_so_hartree": (so.get("delta_so_hartree") or {}).get("ccsd(t)"),
                "delta_so_hf_hartree": (so.get("delta_so_hartree") or {}).get("hf"),
-               "omega_twice": so.get("omega_twice")}
+               "omega_twice": so.get("omega_twice"),
+               # computed under the energy-stable GHF criterion (``stale`` recomputes older GHF failures)
+               "ghf_rule": "energy_stable",
+               "ghf": {k: so[k] for k in ("sf", "so") if isinstance(so.get(k), dict)} or
+                      {k: so[k] for k in ("ghf_grad", "ghf_cycles") if k in so}}
     else:
         p = diatomic_point(spec.element, spec.partner, cfg, spec.r, spec.basis, spec.methods,
                            freeze_f=spec.freeze_f, cv=spec.cv, max_cycle=300)
@@ -331,9 +335,14 @@ def accepted(rec: dict) -> dict:
 
 
 def stale(rec: dict) -> bool:
-    """A failed SCF stored before the SCF rescue chain had SGM (no ``scf_solver`` in the record):
-    recomputed instead of reused (UO / TbF / UC route tests: 136 / 218 / 149 such points)."""
-    return rec.get("status") == "SCF_NOT_CONVERGED" and "scf_solver" not in rec
+    """Failed records from before a rescue existed, recomputed instead of reused: an SCF failure
+    stored before the SCF rescue chain had SGM (no ``scf_solver``; UO / TbF / UC route tests:
+    136 / 218 / 149 such points) and a GHF failure of an SO point stored before the energy-stable
+    GHF criterion (no ``ghf_rule``; UO 2026-12-09: both charges SO_FAILED)."""
+    status = str(rec.get("status", ""))
+    if status == "SCF_NOT_CONVERGED" and "scf_solver" not in rec:
+        return True
+    return status.startswith("GHF_") and status.endswith("_NOT_CONVERGED") and "ghf_rule" not in rec
 
 
 def cached_point(spec: PointSpec, cache: Path, fn: Callable[[PointSpec], dict] = compute_point) -> dict:

@@ -393,3 +393,32 @@ def test_scf_stops_when_the_gradient_stagnates(monkeypatch):
     seen.clear()
     full = ascf.axial_uhf(ints, X3, minao_density(mol, ints), conv_tol_grad=0.0, max_cycle=30, stagnation_window=0)
     assert full.cycles == 30 and not seen
+
+
+def test_ghf_accepts_an_energy_stable_solution_at_the_gradient_noise_floor(monkeypatch):
+    """UO SO points (2026-12-09): energy stationary to 1e-12 Eh while the commutator hovers at
+    1-2e-7, just above conv_tol_grad.  With a gradient noise floor of ~1e-6 (noise added to the
+    Fock matrix) the GHF converges by the energy-stable rule to the exact energy; without the rule
+    it does not converge."""
+    from openea_benchmark.axial import soc
+    from openea_benchmark.axial.scf import axial_uhf
+    mol = gto.M(atom="N 0 0 0; H 0 0 1.037", basis="cc-pvdz", spin=2, symmetry="C1", verbose=0)
+    ints = axial_integrals(mol, cholesky_tol=1e-8)
+    u = axial_uhf(ints, X3, minao_density(mol, ints))
+    n = ints.hcore.shape[0]
+    h = np.block([[ints.hcore, np.zeros((n, n))], [np.zeros((n, n)), ints.hcore]])
+    start = soc.spinor_start(u, False)[0]
+    exact = soc.axial_ghf(ints, h, start)
+    assert exact.converged and exact.converged_by == "gradient"
+    original, rng = soc.ghf_fock, np.random.default_rng(7)
+
+    def noisy(ints_, h2, dm):
+        f, e = original(ints_, h2, dm)
+        x = rng.normal(scale=5e-7, size=f.shape)
+        return f + x + x.T, e
+    monkeypatch.setattr(soc, "ghf_fock", noisy)
+    g = soc.axial_ghf(ints, h, start, max_cycle=80)
+    assert g.converged and g.converged_by == "energy_stable" and 1e-7 < g.grad < 1e-5
+    assert g.e_tot == pytest.approx(exact.e_tot, abs=1e-8)
+    monkeypatch.setattr(soc, "GHF_ENERGY_STABLE_CYCLES", 10 ** 6)
+    assert not soc.axial_ghf(ints, h, start, max_cycle=80).converged

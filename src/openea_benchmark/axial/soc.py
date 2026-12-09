@@ -87,6 +87,18 @@ class AxialGHFResult:
     mo_energy: np.ndarray
     nocc: int
     two_omega: np.ndarray     # 2 Omega of every spinor
+    converged_by: str = ""    # "gradient" or "energy_stable" (GHF_ENERGY_STABLE_CYCLES, GHF_STABLE_GRAD_TOL)
+    grad: float = float("nan")
+
+
+# UO SO points, 2026-12-09: the SO GHF energy is stationary to 1e-12 Eh from cycle ~40 on, the
+# commutator hovers at 1-2e-7 (noise floor of Cholesky 1e-8 integrals over ~580 spinors), so
+# reaching conv_tol_grad = 1e-7 was luck (UO anion 5f3 7s2: 120 cycles in one run, not within 200
+# in the route run; both UO charges ended SO_FAILED).  A GHF whose energy changed by less than
+# conv_tol in each of the last GHF_ENERGY_STABLE_CYCLES cycles with a gradient below
+# GHF_STABLE_GRAD_TOL is converged (energy error ~ grad^2 ~ 1e-10 Eh).
+GHF_ENERGY_STABLE_CYCLES = 10
+GHF_STABLE_GRAD_TOL = 1e-5
 
 
 def spinor_start(uhf, flip: bool) -> tuple[np.ndarray, list[int]]:
@@ -136,7 +148,7 @@ def axial_ghf(ints: AxialIntegrals, h2: np.ndarray, start: np.ndarray, follow: l
     dm = start @ start.T
     diis = DIIS()
     diis.space = diis_space
-    e_old, converged = None, False
+    e_old, converged, converged_by, changes = None, False, "", []
 
     def diagonalize(f):
         coeff, energy, occ, wl = np.zeros((2 * n, 2 * n)), np.zeros(2 * n), np.zeros(2 * n, bool), np.zeros(2 * n, int)
@@ -167,8 +179,14 @@ def axial_ghf(ints: AxialIntegrals, h2: np.ndarray, start: np.ndarray, follow: l
         grad = float(np.abs(err).max())
         if verbose:
             print(f"GHF cycle {cycle:3d}  E = {e:.12f}  grad = {grad:.2e}", flush=True)
-        if e_old is not None and abs(e - e_old) < conv_tol and grad < conv_tol_grad:
-            converged = True
+        if e_old is not None:
+            changes.append(abs(e - e_old))
+        if changes and changes[-1] < conv_tol and grad < conv_tol_grad:
+            converged, converged_by = True, "gradient"
+            break
+        if (len(changes) >= GHF_ENERGY_STABLE_CYCLES and max(changes[-GHF_ENERGY_STABLE_CYCLES:]) < conv_tol
+                and grad < GHF_STABLE_GRAD_TOL):
+            converged, converged_by = True, "energy_stable"
             break
         e_old = e
         if cycle > 1:
@@ -181,7 +199,8 @@ def axial_ghf(ints: AxialIntegrals, h2: np.ndarray, start: np.ndarray, follow: l
     coeff, energy, occ, wl = diagonalize(f)
     order = np.lexsort((energy, ~occ))
     return AxialGHFResult(e_tot=e, converged=converged, cycles=cycle, mo_coeff=coeff[:, order],
-                          mo_energy=energy[order], nocc=int(occ.sum()), two_omega=wl[order])
+                          mo_energy=energy[order], nocc=int(occ.sum()), two_omega=wl[order],
+                          converged_by=converged_by, grad=grad)
 
 
 def ghf_cc(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, nfrozen: int,

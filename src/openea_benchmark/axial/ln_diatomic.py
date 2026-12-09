@@ -735,9 +735,10 @@ def diatomic_soc_increment(element: str, partner: str, cfg: LnXConfig, r: float,
            "omega_twice": int(2 * cfg.m_l + (-1 if lowest_omega_flip(cfg) else 1) * cfg.spin)}
     for label, h in (("sf", hsf2), ("so", h2)):
         g = axial_ghf(ints, h, start, follow=list(range(start.shape[1])), level_shift=0.1)
-        if not g.converged:
-            return {"status": f"GHF_{label}_NOT_CONVERGED"}
-        out[label] = {"hf": g.e_tot}
+        if not g.converged:   # "ghf_rule": failed under the energy-stable criterion (not stale)
+            return {"status": f"GHF_{label}_NOT_CONVERGED", "ghf_rule": "energy_stable", "ghf_grad": g.grad,
+                    "ghf_cycles": g.cycles}
+        out[label] = {"hf": g.e_tot, "ghf_converged_by": g.converged_by, "ghf_grad": g.grad, "ghf_cycles": g.cycles}
         if "ccsd(t)" in methods:
             try:
                 g, nfz = frozen_first_spinors(mol, ints, g, element, partner)
