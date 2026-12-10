@@ -364,6 +364,12 @@ def build_parser() -> argparse.ArgumentParser:
              "CCSD(T) (default 4 / 2; coverage sweeps: 1)",
     )
     parser.add_argument(
+        "--route-b-mode", choices=("determinants", "manifold"), default="determinants",
+        help="Route B for ionic partners: 'determinants' (UHF / CCSD(T) screen of every axial determinant, GHF "
+             "spin-orbit) or 'manifold' (SO-CASPT2 manifold for the ground Omega level, its parent and Delta_SO, "
+             "CCSD(T)/CBS for the parent: ln_manifold_route)",
+    )
+    parser.add_argument(
         "--no-run-watch", action="store_true",
         help="do not start the diagnostic companion process (run_watch: resource / stage timeline, "
              "alerts, summary in <system>/watch/); OPENEA_RUN_WATCH=0 does the same",
@@ -441,6 +447,16 @@ def _run_symmetry_auto(args) -> int:
             route_b.SCREEN_KEEP_PER_F = route_b.SCREEN_KEEP_PER_SECTOR = max(1, args.route_b_screen_keep)
         if args.route_b_max_configurations is not None:
             route_b.MAX_SCREEN_CONFIGURATIONS = max(0, args.route_b_max_configurations)
+        if args.route_b_mode == "manifold" and route_b.partner_model(pair[1]) == "ionic":
+            from .ln_manifold_route import final_verdict as manifold_verdict, run_route_b_manifold
+            print(f"[SYMMETRY AUTO] route B (SO-CASPT2 manifold + CCSD(T) parent) for {atom_a}{atom_b}", flush=True)
+            route = run_route_b_manifold(element=pair[0], partner=pair[1], output_dir=system_dir / "route_b")
+            verdict = manifold_verdict(route)
+            _write_json(system_dir / "final_verdict.json", {"system": f"{atom_a}{atom_b}", "route": "B_MANIFOLD",
+                                                            "outcome": verdict["outcome"], "final_verdict": verdict})
+            print("[SYMMETRY AUTO] " + json.dumps({"system": f"{atom_a}{atom_b}", "route": "B_MANIFOLD",
+                                                   "final_verdict": verdict}, default=str), flush=True)
+            return 0
         print(f"[SYMMETRY AUTO] route B (axial determinants) for {atom_a}{atom_b}"
               + (f", stop after {stop}" if stop else ""), flush=True)
         route = run_route_b(element=pair[0], partner=pair[1], output_dir=system_dir / "route_b", stop_after=stop)

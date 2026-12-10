@@ -83,6 +83,15 @@ def _verdict(system_dir: Path) -> dict | None:
             if isinstance(fv, dict) and fv.get("outcome"):
                 return {"outcome": fv["outcome"], "ea_ev": fv.get("ea_ev"), "lower": fv.get("ea_lower_ev"),
                         "upper": fv.get("ea_upper_ev"), "source": str(path)}
+    rm = system_dir / "route_b" / "route_b_manifold.json"
+    if rm.is_file():
+        try:
+            rec = json.loads(rm.read_text())
+        except (OSError, ValueError):
+            rec = {}
+        if rec.get("status") == "CLEARED":
+            return {"outcome": "EA", "ea_ev": rec.get("ea0_ev"), "lower": rec.get("ea0_lower_ev"),
+                    "upper": rec.get("ea0_upper_ev"), "source": str(rm)}
     rb = system_dir / "route_b" / "route_b.json"
     if rb.is_file():
         try:
