@@ -539,3 +539,17 @@ def test_cpu_gate_caps_committed_threads_of_running_tasks():
     assert cpu_gate_admits(load=20.0, ncpu=80, held=15, threads=10, frac=1.0, running=15, overcommit=2.0)
     assert not cpu_gate_admits(load=20.0, ncpu=80, held=16, threads=10, frac=1.0, running=16, overcommit=2.0)
     assert cpu_gate_admits(load=20.0, ncpu=80, held=16, threads=10, frac=1.0, running=16, overcommit=None)
+
+
+def test_thread_budget_from_physical_cores_caps_the_core_slots(monkeypatch):
+    """2 sockets x 2 cores with hyper-threading: 8 logical CPUs, 4 physical cores; the slots of a
+    run are capped so that slots x threads stays within 1.1 x physical cores (2026-12-10)."""
+    from openea_benchmark import point_pool as pp
+    cpuinfo = "".join(f"processor\t: {i}\nphysical id\t: {i // 4}\ncore id\t\t: {i % 2}\n\n" for i in range(8))
+    assert pp.physical_cores(cpuinfo) == 4
+    assert pp.capped_slots(32, 10, budget=44) == 4 and pp.capped_slots(32, 4, budget=44) == 11
+    assert pp.capped_slots(2, 10, budget=44) == 2 and pp.capped_slots(32, 50, budget=44) == 1
+    monkeypatch.setenv(pp.THREAD_BUDGET_ENV, "20")
+    assert pp.thread_budget() == 20 and pp.capped_slots(32, 10) == 2
+    monkeypatch.delenv(pp.THREAD_BUDGET_ENV)
+    assert pp.thread_budget() == round(1.1 * pp.physical_cores())

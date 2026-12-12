@@ -88,14 +88,60 @@ def _init_worker(threads: int, slot_dir: str | None, n_slots: int,
     use_process_scratch()
 
 
+# Machine-wide thread budget (2026-12-10): the server has 40 physical cores (2 x Xeon Gold 6248,
+# hyper-threading on: 80 logical CPUs); the benchmark of 2026-12-04 found no gain from the second
+# hardware thread (OpenBLAS dgemm best at 20 threads, MKL at 40, 80 slower).  The CPU gate used the
+# 80 logical CPUs and 1.25 x 80 committed threads, the run scripts 32 core slots of 10 threads; on
+# 2026-12-10 verify9 alone ran ~150 runnable threads (load 250): every point took several times its
+# time.  Now the core slots of a run are capped at THREAD_BUDGET // threads (44 // 10 = 4 tasks of
+# 10 threads) and the gate compares against the physical cores.  OPENEA_THREAD_BUDGET overrides.
+THREAD_BUDGET_ENV = "OPENEA_THREAD_BUDGET"
+THREAD_BUDGET_PER_CORE = 1.1
+
+
+def physical_cores(cpuinfo: str | None = None) -> int:
+    """Distinct (physical id, core id) pairs of /proc/cpuinfo; the logical CPU count without it."""
+    try:
+        text = cpuinfo if cpuinfo is not None else Path("/proc/cpuinfo").read_text()
+    except OSError:
+        return os.cpu_count() or 1
+    cores, phys = set(), None
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "physical id":
+            phys = value
+        elif key == "core id":
+            cores.add((phys, value))
+    return len(cores) or (os.cpu_count() or 1)
+
+
+def thread_budget() -> int:
+    """Threads all OpenEA tasks on this machine may use together."""
+    try:
+        return max(1, int(os.environ[THREAD_BUDGET_ENV]))
+    except (KeyError, ValueError):
+        return max(1, int(round(THREAD_BUDGET_PER_CORE * physical_cores())))
+
+
+def capped_slots(n_slots: int, threads: int, budget: int | None = None) -> int:
+    """Core slots such that slots x threads stays within the thread budget (at least one)."""
+    budget = thread_budget() if budget is None else budget
+    return max(1, min(int(n_slots), budget // max(1, int(threads))))
+
+
 def configure_point_pool(*, workers: int, threads: int, slot_dir: str | Path | None = None,
                          n_slots: int = 0, mem_limit_frac: float = 0.0, mem_reserve_mb: int = 0) -> None:
-    """Create the shared pool (workers > 1), the core-slot budget (n_slots > 0) and the memory gate."""
+    """Create the shared pool (workers > 1), the core-slot budget (n_slots > 0, capped by the
+    machine's thread budget) and the memory gate."""
     global _POOL, _WORKERS, _SLOT_DIR, _N_SLOTS, _THREADS, _MEM_LIMIT_FRAC, _MEM_RESERVE_MB
     shutdown_point_pool()
     _WORKERS, _THREADS = max(1, int(workers)), max(1, int(threads))
     _SLOT_DIR = str(slot_dir) if slot_dir and n_slots > 0 else None
-    _N_SLOTS = int(n_slots) if _SLOT_DIR else 0
+    _N_SLOTS = capped_slots(n_slots, _THREADS) if _SLOT_DIR else 0
+    if _SLOT_DIR and _N_SLOTS < int(n_slots):
+        print(f"[CPU BUDGET] {n_slots} core slots x {_THREADS} threads exceed the budget of {thread_budget()} "
+              f"threads ({physical_cores()} physical cores): {_N_SLOTS} slots", flush=True)
     _MEM_LIMIT_FRAC = float(mem_limit_frac) if _SLOT_DIR else 0.0
     _MEM_RESERVE_MB = max(0, int(mem_reserve_mb))
     if _SLOT_DIR:
@@ -374,7 +420,7 @@ CPU_GATE_HEAD_POLL_S = 0.25
 # logical cores (2026-12-01, load 220; OpenMP barriers wait for descheduled threads).  1.25 (user
 # decision 2026-12-01): about 10 tasks of 10 threads.  OPENEA_THREAD_OVERCOMMIT overrides.
 THREAD_OVERCOMMIT_ENV = "OPENEA_THREAD_OVERCOMMIT"
-DEFAULT_THREAD_OVERCOMMIT = 1.25
+DEFAULT_THREAD_OVERCOMMIT = THREAD_BUDGET_PER_CORE   # of the physical cores
 
 
 def cpu_gate_admits(load: float, ncpu: int, held: int, threads: int, frac: float, ramping: int = 0,
@@ -502,7 +548,7 @@ def _wait_for_cpu(handle) -> None:
         frac = 1.0
     if frac <= 0.0:
         return
-    ncpu = os.cpu_count() or 1
+    ncpu = physical_cores()   # busy logical CPUs measured against the physical cores (2026-12-10)
     announced = registered = False
     while True:
         with open(os.path.join(_SLOT_DIR, "cpugate.lock"), "a+") as gate, \
