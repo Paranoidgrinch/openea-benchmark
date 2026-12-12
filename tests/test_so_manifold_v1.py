@@ -27,6 +27,8 @@ def test_input_uses_single_state_caspt2_and_spin_orbit_rassi():
     assert [b[:2] for b in blocks] == [(6, 1), (6, 2), (4, 1), (4, 2)]
     text = sm.molcas_input("U", "O", -1, 1.86, blocks, space)
     assert text.count("&RASSCF") == 4 and text.count("NoMult") == 4 and "Inactive = 26 22" in text
+    # every block from the same guess orbitals (no order dependence, no common orbitals of one spin)
+    assert text.count(">>> COPY $Project.GssOrb INPORB") == 4 and text.count("LumOrb") == 4 and "&GUESSORB" in text
     assert "SpinOrbit" in text and "EJOB" in text and "MEES" in text and "Group = XY" in text
 
 

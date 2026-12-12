@@ -79,19 +79,36 @@ def default_blocks(n_active: int, roots: int = ROOTS) -> list[tuple[int, int, in
     return blocks
 
 
-def molcas_input(element: str, partner: str, charge: int, r_angstrom: float, blocks, space: dict) -> str:
+def _head(element: str, partner: str, r_angstrom: float) -> list[str]:
+    return ["&GATEWAY", "Coord", "2", "Angstrom", f"{element}1  0.0 0.0 0.0",
+            f"{partner}2  0.0 0.0 {float(r_angstrom):.6f}", "Group = XY", f"Basis = {BASIS}", "AMFI",
+            "AngMom = 0.0 0.0 0.0", "", "&SEWARD", "", "&GUESSORB", ""]
+
+
+def _rasscf(charge: int, block, space: dict, title: str, extra=()) -> list[str]:
+    mult, irrep, nroots = block
     ia, ib = space["inactive"]
     ra, rb = space["ras2"]
+    return ["&RASSCF", f"Title = q{charge} 2S+1={mult} irrep {irrep} {title}", f"Symmetry = {irrep}",
+            f"Spin = {mult}", f"Charge = {charge}", f"nActEl = {space['n_active']} 0 0",
+            f"Inactive = {ia} {ib}", f"Ras2 = {ra} {rb}", f"CIRoot = {nroots} {nroots} 1",
+            "Iterations = 200 100", *extra, ""]
+
+
+def molcas_input(element: str, partner: str, charge: int, r_angstrom: float, blocks, space: dict) -> str:
+    """Every block its own state-averaged CASSCF, each started from the same guess orbitals
+    (GuessOrb), then single-state CASPT2; RASSI couples the blocks (non-orthogonal orbital sets).
+    Starting a block from the previous block's orbitals made the result depend on the order (UO-
+    2026-12-12: sextets first sent the quartet a block to a solution with 4I 0.56 eV too high);
+    one block's orbitals for all blocks favoured that block's spin (UO: triplet orbitals put 3H
+    below 5I, against the experimental X(1)4 from 5I)."""
     fa, fb = space["frozen"]
-    lines = ["&GATEWAY", "Coord", "2", "Angstrom", f"{element}1  0.0 0.0 0.0",
-             f"{partner}2  0.0 0.0 {float(r_angstrom):.6f}", "Group = XY", f"Basis = {BASIS}", "AMFI",
-             "AngMom = 0.0 0.0 0.0", "", "&SEWARD", ""]
+    lines = _head(element, partner, r_angstrom)
     for k, (mult, irrep, nroots) in enumerate(blocks, start=1):
         roots = " ".join(str(i) for i in range(1, nroots + 1))
-        lines += ["&RASSCF", f"Title = q{charge} 2S+1={mult} irrep {irrep}", f"Symmetry = {irrep}",
-                  f"Spin = {mult}", f"Charge = {charge}", f"nActEl = {space['n_active']} 0 0",
-                  f"Inactive = {ia} {ib}", f"Ras2 = {ra} {rb}", f"CIRoot = {nroots} {nroots} 1",
-                  "Iterations = 200 100", "", f">>> COPY $Project.JobIph JOBIPH{k}", "",
+        lines += [">>> COPY $Project.GssOrb INPORB", ""] + \
+                 _rasscf(charge, (mult, irrep, nroots), space, "", ("LumOrb",)) + \
+                 [f">>> COPY $Project.JobIph JOBIPH{k}", "",
                   "&CASPT2", f"Multistate = {nroots} {roots}", "NoMult", f"Imaginary = {IMAGINARY}",
                   f"IPEA = {IPEA}", f"Frozen = {fa} {fb}", "MaxIter = 100", "",
                   f">>> COPY $Project.JobMix JOB{k:03d}", ""]
@@ -176,25 +193,29 @@ def run(element: str, partner: str, charge: int, r_angstrom: float, workdir: Pat
     """OpenMolcas manifold for one charge (cached by input digest), parsed."""
     space = active_space(element, partner, charge)
     blocks = blocks or default_blocks(space["n_active"])
-    text = molcas_input(element, partner, charge, r_angstrom, blocks, space)
     workdir = Path(workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
-    out, stamp = workdir / "manifold.out", workdir / "manifold.input.sha256"
-    digest = sha256(text.encode()).hexdigest()
-    if not (out.is_file() and stamp.is_file() and stamp.read_text().strip() == digest
-            and "Happy landing" in out.read_text()):
-        (workdir / "manifold.input").write_text(text)
-        (workdir / "scratch").mkdir(exist_ok=True)
-        root = Path(molcas or os.environ.get("OPENEA_MOLCAS_OMP",
-                                             Path(__file__).resolve().parents[3] / "molcas_dev" / "install-omp"))
-        env = dict(os.environ, MOLCAS=str(root), MOLCAS_WORKDIR=str(workdir / "scratch"), MOLCAS_MEM=str(memory_mb),
-                   MOLCAS_PROJECT="manifold", OMP_NUM_THREADS=str(threads))
-        with open(out, "w") as fh:
-            subprocess.run(["nice", "-n", "19", str(root / "pymolcas"), "manifold.input"], cwd=workdir, env=env,
-                           stdout=fh, stderr=subprocess.STDOUT, check=False)
-        stamp.write_text(digest)
-    result = out.read_text()
-    if "Happy landing" not in result:
+    root = Path(molcas or os.environ.get("OPENEA_MOLCAS_OMP",
+                                         Path(__file__).resolve().parents[3] / "molcas_dev" / "install-omp"))
+
+    def molcas(name: str, text: str) -> str:
+        out, stamp = workdir / f"{name}.out", workdir / f"{name}.input.sha256"
+        digest = sha256(text.encode()).hexdigest()
+        if not (out.is_file() and stamp.is_file() and stamp.read_text().strip() == digest
+                and "Happy landing" in out.read_text()):
+            (workdir / f"{name}.input").write_text(text)
+            scratch = workdir / f"scratch_{name}"
+            scratch.mkdir(exist_ok=True)
+            env = dict(os.environ, MOLCAS=str(root), MOLCAS_WORKDIR=str(scratch), MOLCAS_MEM=str(memory_mb),
+                       MOLCAS_PROJECT=name, OMP_NUM_THREADS=str(threads))
+            with open(out, "w") as fh:
+                subprocess.run(["nice", "-n", "19", str(root / "pymolcas"), f"{name}.input"], cwd=workdir, env=env,
+                               stdout=fh, stderr=subprocess.STDOUT, check=False)
+            stamp.write_text(digest)
+        return out.read_text()
+
+    result = molcas("manifold", molcas_input(element, partner, charge, r_angstrom, blocks, space))
+    if "Happy landing" not in result or "::    RASSI State" not in result:
         return {"status": "MOLCAS_FAILED", "space": space, "blocks": blocks}
     parsed = parse(result, blocks)
     return {"status": "COMPLETED", "space": space, "blocks": blocks, "ground": ground(parsed), **parsed}
