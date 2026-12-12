@@ -1,0 +1,29 @@
+{
+  "molecule": "UO",
+  "source": "L. A. Kaledin, J. E. McCord, M. C. Heaven, J. Mol. Spectrosc. 164, 27-65 (1994); Table III (observed T0), Table X / XII (ligand-field model fitted to the observations, 5f3 [4I] 7s states), Table XIII (5f2 7s2)",
+  "units": "cm-1, T0 relative to X(1)4 v=0",
+  "r_e_angstrom": {"5f3 7s": 1.8383, "5f2 7s2": 1.7932},
+  "observed": [
+    {"state": "X(1)4", "omega": 4, "t0": 0.0, "configuration": "5f3 7s (84.5 %, 15.4 % 5f2 7s2)"},
+    {"state": "(2)4", "omega": 4, "t0": 294.119, "configuration": "5f2 7s2"},
+    {"state": "(1)3", "omega": 3, "t0": 651.125, "configuration": "5f3 7s"},
+    {"state": "(1)2", "omega": 2, "t0": 958.664, "configuration": "5f3 7s"},
+    {"state": "(1)5", "omega": 5, "t0": 1043.00, "configuration": "5f3 7s"},
+    {"state": "(3)4", "omega": 4, "t0": 1574.09, "configuration": "5f3 7s"},
+    {"state": "(3)3", "omega": 3, "t0": 1941.48, "configuration": "5f3 7s", "tentative": true},
+    {"state": "(2)2", "omega": 2, "t0": 2118, "configuration": "5f3 7s", "tentative": true},
+    {"state": "(1)6", "omega": 6, "t0": 4469, "configuration": "5f3 7s", "tentative": true}
+  ],
+  "ligand_field_5f3_7s": {
+    "0": [1253.7, 2272.0, 5663.9, 5886.8],
+    "1": [1181.3, 2235.0, 5634.5, 5847.6],
+    "2": [978.1, 2118.8, 5541.6, 5734.3],
+    "3": [634.2, 1915.0, 5371.0, 5552.4],
+    "4": [0.0, 1598.6, 5091.8, 5295.4],
+    "5": [1043.8, 4595.4, 4951.4, 9318.8],
+    "6": [4469.1, 9020.2, 9573.5],
+    "7": [8615.0],
+    "8": [13445.4]
+  },
+  "note": "Lowest 5f3 7s levels: the J=4 multiplet of U2+ 5f3(4I9/2) 7s split by the ligand field (Omega 4 < 3 < 2 < 1 < 0, 0-1254 cm-1), the J=5 multiplet starting at Omega 5 (1044). Benchmark for the SO-CASPT2 manifold (so_manifold), 2026-12-12: per-block GuessOrb scheme gives Omega 3 ground (Omega 4 at +438), sequential-orbital scheme Omega 4 ground with Omega 0/2/1/3 at 273-452 and Omega 5 at 2272; neither within 300 cm-1."
+}
