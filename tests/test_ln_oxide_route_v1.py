@@ -929,3 +929,23 @@ def test_ghf_failures_from_before_the_energy_stable_rule_are_recomputed():
     assert not rb.stale({"status": "GHF_so_NOT_CONVERGED", "ghf_rule": "energy_stable"})
     assert not rb.stale({"status": "COMPLETED", "delta_so_hartree": -0.002})
     assert rb.stale({"status": "SCF_NOT_CONVERGED"}) and not rb.stale({"status": "SCF_NOT_CONVERGED", "scf_solver": "SGM"})
+
+
+def test_f_element_dz_basis_has_diffuse_shells_and_a_new_point_key():
+    """e-aug-cc-pVDZ-X2C of the f elements was identical to cc-pVDZ-X2C (the generic even-tempered
+    rule found fewer than two stand-alone primitives per l); ae-aug adds one diffuse primitive per l
+    from all primitives, TZ unchanged; DZ point keys carry the revision (2026-12-12)."""
+    from openea_benchmark.axial.ln_oxide import _ln_basis
+    from openea_benchmark.heavy_elements import basis_name_for, resolve_named_basis
+    nf = lambda shells: sum((2 * s[0] + 1) * (len(s[1]) - 1) for s in shells)
+    plain = resolve_named_basis(basis_name_for("Tb", "cc-pVDZ"), "Tb").shells
+    dz = _ln_basis("Tb", "D")
+    assert nf(dz) > nf(plain)
+    small = lambda shells, l: min(p[0] for s in shells if s[0] == l for p in s[1:])
+    assert all(small(dz, l) < small(plain, l) for l in (0, 1, 2))
+    tz_e = resolve_named_basis(basis_name_for("Tb", "aug-cc-pVTZ"), "Tb").shells
+    assert _ln_basis("Tb", "T") == tz_e                     # TZ: the e-aug extension already worked
+    spec = rb.PointSpec("Tb", {"f_alpha": [3, 2, 1, 0, -1, -2, -3], "f_beta": [3], "s_alpha": 1, "s_beta": 0,
+                               "d_alpha": [], "d_beta": [], "series": "Ln"}, 1.82, "D")
+    assert f"_D{rb.DZ_BASIS_REVISION}_1.8200_" in spec.key()
+    assert "_T_1.8200_" in rb.PointSpec(**{**spec.__dict__, "basis": "T"}).key()

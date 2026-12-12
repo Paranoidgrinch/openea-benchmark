@@ -343,6 +343,12 @@ def resolve_named_basis(name: str, element: str) -> LoadedBasis | None:
     primitive per angular momentum) for a ``d-`` name that no library has."""
     loaded = load_basis(name, element)
     low = name.lower()
+    if loaded is None and low.startswith("ae-aug-"):
+        base = resolve_named_basis(name[len("ae-aug-"):], element)
+        if base is None:
+            return None
+        return LoadedBasis(even_tempered_diffuse_all_primitives(base.shells), base.ecp, base.ecp_electrons,
+                           f"ae-aug-{base.provenance}(EVEN_TEMPERED_ALL_PRIMITIVES)")
     if loaded is not None or not low.startswith(("d-", "e-aug-")):
         return loaded
     # d-NAME: NAME plus one even-tempered diffuse primitive per l; e-aug-cc-X: the
@@ -354,6 +360,28 @@ def resolve_named_basis(name: str, element: str) -> LoadedBasis | None:
     tag = "d-" if low.startswith("d-") else "e-aug-"
     return LoadedBasis(_even_tempered_extra_diffuse(base.shells), base.ecp, base.ecp_electrons,
                        f"{tag}{base.provenance}(EVEN_TEMPERED_CONSTRUCTED)")
+
+
+def even_tempered_diffuse_all_primitives(shells: list) -> list:
+    """The e-aug construction (one more even-tempered diffuse primitive per l) with the exponents
+    taken from every primitive of an l where fewer than two primitives stand alone.  The generic
+    rule (cbs_stage._even_tempered_extra_diffuse) uses only primitives that form a contracted
+    function on their own; the generally contracted cc-pVDZ-X2C sets of La-Lu and Ac-Lr have fewer
+    than two of them per l, so e-aug-cc-pVDZ-X2C was identical to cc-pVDZ-X2C (found 2026-12-12:
+    every Route B "aDZ" point of an f element had no diffuse functions; TZ was extended)."""
+    from .cbs_stage import _even_tempered_extra_diffuse
+    extended = _even_tempered_extra_diffuse(shells)
+    have = {int(sh[0]) for sh in extended[len(shells):]}
+    by_l: dict[int, set] = {}
+    for shell in shells:
+        by_l.setdefault(int(shell[0]), set()).update(float(p[0]) for p in shell[1:])
+    extra = []
+    for l, exps in sorted(by_l.items()):
+        if l in have or len(exps) < 2:
+            continue
+        a1, a2 = sorted(exps)[:2]
+        extra.append([l, [a1 * a1 / a2, 1.0]])
+    return list(extended) + extra
 
 
 def mole_basis_kwargs(atoms: Sequence[str], basis: Any) -> dict:

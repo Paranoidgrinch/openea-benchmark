@@ -110,7 +110,12 @@ def _ln_basis(element, x, uncontract: bool = False, cv: bool = False):
     from pyscf import gto
     from openea_benchmark.heavy_elements import basis_name_for, resolve_named_basis
     family = f"aug-cc-pwCV{x}Z" if cv else f"aug-cc-pV{x}Z"
-    shells = resolve_named_basis(basis_name_for(element, family), element).shells
+    name = basis_name_for(element, family)
+    if x == "D" and name.startswith("e-aug-"):
+        # the f elements' e-aug-cc-pVDZ-X2C had no diffuse shell (heavy_elements.
+        # even_tempered_diffuse_all_primitives); Route B point keys carry DZ_BASIS_REVISION
+        name = "ae-aug-" + name[len("e-aug-"):]
+    shells = resolve_named_basis(name, element).shells
     return gto.uncontract(shells) if uncontract else shells
 
 

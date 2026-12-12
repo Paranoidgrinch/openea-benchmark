@@ -123,6 +123,9 @@ WALK_STEP_WEAK_ANGSTROM = 0.05     # dispersion-bound pairs (``bound_screen_dist
 WEAK_SHIFT_ANGSTROM = 0.3          # CCSD(T) minimum this far from the SCF one: weakly bound
 WALK_MAX_STEPS = 30
 CHARGES = (("neutral", 0), ("anion", -1))
+# DZ points of the f elements with diffuse functions (ae-aug-cc-pVDZ-X2C, 2026-12-12): the key changes
+# so that no point of the earlier, diffuse-less DZ basis is reused.
+DZ_BASIS_REVISION = "ae"
 MAX_SCREEN_CONFIGURATIONS = 500
 # Screen budget per charge (2026-12-08).  A pair computed 6-12 screen points per hour on its 4
 # point workers (coverage sweep).  The pairs screened so far had 56-348 configurations per charge
@@ -213,7 +216,8 @@ class PointSpec:
     def key(self) -> str:
         label = _config(self).label()
         kind = "so" if self.so else ("cv" if self.cv else "")
-        return (f"{self.element}{self.partner}_{label.replace(' ', '_')}_{kind}{self.basis}_{self.r:.4f}_"
+        basis = self.basis + (DZ_BASIS_REVISION if self.basis == "D" else "")
+        return (f"{self.element}{self.partner}_{label.replace(' ', '_')}_{kind}{basis}_{self.r:.4f}_"
                 f"{'+'.join(self.methods)}{'_frozenf' if self.freeze_f else ''}")
 
     def reserve_mb(self) -> float:
