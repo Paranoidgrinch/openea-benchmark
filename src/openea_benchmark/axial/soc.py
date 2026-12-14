@@ -353,3 +353,143 @@ def gccsd_t_energy(t1, t2, eris) -> float:
                          - np.multiply.outer(t1[k], oovv[j, i]))
                 et += float(np.vdot(c, (c + d) / (eo[i] + eo[j] + eo[k] - eabc)))
     return et / 6.0
+
+
+def time_reversed(ints: AxialIntegrals, c: np.ndarray) -> np.ndarray:
+    """Kramers partner of a real spinor c = [c_alpha; c_beta] over the axial AOs: T(chi_m alpha) =
+    chi_-m beta, T(chi_m beta) = -chi_-m alpha (chi_-m = chi_m^*, ``basis.axial_ao_transform``)."""
+    n = ints.hcore.shape[0]
+    partner = _mirror_index(ints)
+    out = np.zeros_like(c)
+    out[n + partner] = c[:n]
+    out[partner] = -c[n:]
+    return out
+
+
+def _mirror_index(ints: AxialIntegrals) -> np.ndarray:
+    """Index of chi_-m for every axial AO chi_m (itself for m = 0)."""
+    u = ints.transform
+    n = u.shape[0]
+    out = np.arange(n)
+    for j in range(n):
+        if ints.m[j] == 0:
+            continue
+        target = u[:, j].conj()
+        for k in np.flatnonzero(ints.m == -ints.m[j]):
+            if np.abs(u[:, k] - target).max() < 1e-12:
+                out[j] = k
+                break
+        else:
+            raise ValueError(f"axial AO {j}: no m -> -m partner")
+    return out
+
+
+def axial_ghf_aoc(ints: AxialIntegrals, h2: np.ndarray, start: np.ndarray, open_col: int, *,
+                  max_cycle: int = 300, conv_tol: float = 1e-10, conv_tol_grad: float = 1e-7,
+                  diis_space: int = 12, level_shift: float = 0.1, verbose: bool = False) -> AxialGHFResult:
+    """Kramers-averaged GHF of a determinant with one unpaired electron (average of configuration,
+    as DIRAC's open-shell reference): the open spinor ``open_col`` of ``start`` and its Kramers
+    partner carry 1/2 electron each, all other occupied spinors are closed Kramers pairs.  The
+    averaged density has no spin polarization, so the soft spin-polarization mode of a heavy pi^1
+    anion is absent (PbO- 2Pi: the pure-Lambda UHF / GHF are no minimum there; minimization ends
+    0.58 eV lower at <S^2> 1.57).
+
+    Each iteration fills every Omega block by energy: the closed spinors of the block, then in the
+    open block and its mirror block the next spinor with 1/2.  Returned: the determinant (closed +
+    open spinor) with its own energy; orbitals are those of the averaged Fock (not Brillouin for
+    the determinant: ``ghf_semicanonical`` before CC)."""
+    from pyscf.lib.diis import DIIS
+    n = ints.hcore.shape[0]
+    two_omega = np.concatenate([2 * ints.m + 1, 2 * ints.m - 1])
+    blocks = {int(w): np.flatnonzero(two_omega == w) for w in np.unique(two_omega)}
+    s = ints.ovlp
+    sg = np.zeros((2 * n, 2 * n))
+    sg[:n, :n] = sg[n:, n:] = s
+    closed = {}
+    open_block = None
+    for col in range(start.shape[1]):
+        w = [k for k, idx in blocks.items() if start[idx, col] @ sg[np.ix_(idx, idx)] @ start[idx, col] > 0.99]
+        if len(w) != 1:
+            raise ValueError(f"start spinor {col} not in one Omega block")
+        if col == open_col:
+            open_block = w[0]
+        else:
+            closed[w[0]] = closed.get(w[0], 0) + 1
+    mirror = -open_block
+    if closed.get(open_block, 0) != closed.get(mirror, 0):
+        raise ValueError("closed spinors of the open block and its mirror block are not Kramers pairs")
+    c_open = start[:, open_col]
+    dm = (start[:, [j for j in range(start.shape[1]) if j != open_col]]
+          @ start[:, [j for j in range(start.shape[1]) if j != open_col]].T
+          + 0.5 * (np.outer(c_open, c_open) + np.outer(time_reversed(ints, c_open), time_reversed(ints, c_open))))
+    diis = DIIS()
+    diis.space = diis_space
+    e_old, converged, changes = None, False, []
+
+    def diagonalize(f):
+        coeff, energy, occ, wl = np.zeros((2 * n, 2 * n)), np.zeros(2 * n), np.zeros(2 * n), np.zeros(2 * n, int)
+        col = 0
+        for k, idx in blocks.items():
+            e_k, c_k = eigh(f[np.ix_(idx, idx)], sg[np.ix_(idx, idx)])
+            nk = closed.get(k, 0)
+            w_ = len(idx)
+            coeff[idx, col:col + w_], energy[col:col + w_], wl[col:col + w_] = c_k, e_k, k
+            occ[col:col + nk] = 1.0
+            if k in (open_block, mirror):
+                occ[col + nk] = 0.5
+            col += w_
+        return coeff, energy, occ, wl
+
+    for cycle in range(1, max_cycle + 1):
+        f, e = ghf_fock(ints, h2, dm)
+        err = f @ dm @ sg - sg @ dm @ f
+        grad = float(np.abs(err).max())
+        if verbose:
+            print(f"AOC-GHF cycle {cycle:3d}  E_av = {e:.12f}  grad = {grad:.2e}", flush=True)
+        if e_old is not None:
+            changes.append(abs(e - e_old))
+        if changes and changes[-1] < conv_tol and grad < conv_tol_grad:
+            converged = True
+            break
+        e_old = e
+        if cycle > 1:
+            f = diis.update(f, err)
+        if level_shift:
+            f = f + level_shift * (sg - sg @ dm @ sg)
+        coeff, energy, occ, wl = diagonalize(f)
+        dm = (coeff * occ) @ coeff.T
+    f, e_av = ghf_fock(ints, h2, dm)
+    coeff, energy, occ, wl = diagonalize(f)
+    # determinant: closed spinors + the open spinor of the open block (not its mirror partner)
+    det = occ == 1.0
+    det_open = np.flatnonzero((occ == 0.5) & (wl == open_block))
+    det[det_open] = True
+    order = np.lexsort((energy, ~det))
+    c_det = coeff[:, order]
+    nocc = int(det.sum())
+    _, e_det = ghf_fock(ints, h2, c_det[:, :nocc] @ c_det[:, :nocc].T)
+    return AxialGHFResult(e_tot=e_det, converged=converged, cycles=cycle, mo_coeff=c_det, mo_energy=energy[order],
+                          nocc=nocc, two_omega=wl[order], converged_by="aoc" if converged else "", grad=grad)
+
+
+def ghf_semicanonical(ints: AxialIntegrals, h2: np.ndarray, ghf: AxialGHFResult, nfrozen: int) -> AxialGHFResult:
+    """Active occupied (after the first ``nfrozen``) and virtual spinors rotated, per Omega block, to
+    diagonalize the determinant's own Fock matrix: (T) uses its diagonal as orbital energies.  The
+    identity for a converged (Brillouin, canonical) GHF."""
+    from dataclasses import replace
+    c = np.array(ghf.mo_coeff)
+    f, _ = ghf_fock(ints, h2, c[:, :ghf.nocc] @ c[:, :ghf.nocc].T)
+    labels = np.asarray(ghf.two_omega)
+    energy = np.array(ghf.mo_energy, dtype=float)
+    cols_all = np.arange(c.shape[1])
+    for space in (cols_all[nfrozen:ghf.nocc], cols_all[ghf.nocc:]):
+        for k in np.unique(labels[space]):
+            cols = space[labels[space] == k]
+            e_k, v = np.linalg.eigh(c[:, cols].T @ f @ c[:, cols])
+            c[:, cols], energy[cols] = c[:, cols] @ v, e_k
+    fz = cols_all[:nfrozen]
+    energy[fz] = np.einsum("pi,pq,qi->i", c[:, fz], f, c[:, fz])
+    occ_order = nfrozen + np.argsort(energy[nfrozen:ghf.nocc], kind="stable")
+    vir_order = ghf.nocc + np.argsort(energy[ghf.nocc:], kind="stable")
+    order = np.concatenate([fz, occ_order, vir_order])
+    return replace(ghf, mo_coeff=c[:, order], mo_energy=energy[order], two_omega=labels[order])

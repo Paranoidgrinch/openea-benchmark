@@ -28,3 +28,11 @@ for the selected states of every automated run (`--no-soc` skips it).
   A minimal open-shell CAS gave ClO 196 cm-1; the ROHF-like pi* is too
   O-localized.  The ClO remainder needs dynamic correlation (MRCI-level).
 - Assembly: included only when CLEARED; the bound widens the EA_0 interval.
+
+## Beyond Kr (2026-12-14)
+
+Molecules with an atom beyond Kr no longer use the first-order layer nor, by default, the
+SO-XMS-CASPT2 multistate layer (`spin_orbit_multistate.py`): the two-component X2CAMF-GCCSD(T)
+increment of the selected states replaces it (`OPENEA_V1_SPIN_ORBIT_2C.md`, building block B1).
+The multistate layer remains the fallback when a state lies outside the 2c scheme, and with
+`--no-two-component-soc`.

@@ -191,6 +191,9 @@ class AcquisitionSettings:
     zpe_stage: bool = False
     cv_stage: bool = False
     soc_stage: bool = False
+    # Building block B1 (2026-12-13): molecules beyond Kr get the two-component X2CAMF-GCCSD(T)
+    # spin-orbit increment (spin_orbit_2c); False keeps SO-XMS-CASPT2 (spin_orbit_multistate)
+    two_component_soc: bool = True
     sr_stage: bool = False
     post_cc_stage: bool = False
     # Delta_Q basis option of the post-CC layer, chosen per run ("cc-pvdz" | "aug-cc-pvdz";
@@ -581,9 +584,11 @@ def run_benchmark_acquisition(
         if electronic_ea is None or not settings.soc_stage or unbound:
             return None
         from .spin_orbit_stage import run_spin_orbit_stage
+        from .spin_orbit_2c import TwoComponentSOPolicy
         return run_spin_orbit_stage(
             electronic_ea=electronic_ea, requests=live,
-            output_dir=output_dir / "spin_orbit", competitors=(cbs or {}).get("competitor_ranking_at_cbs") or ())
+            output_dir=output_dir / "spin_orbit", competitors=(cbs or {}).get("competitor_ranking_at_cbs") or (),
+            two_component=TwoComponentSOPolicy() if settings.two_component_soc else None)
 
     def stage_post_cc():
         if electronic_ea is None or not settings.post_cc_stage or unbound:

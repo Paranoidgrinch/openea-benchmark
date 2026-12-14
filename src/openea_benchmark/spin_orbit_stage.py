@@ -271,9 +271,66 @@ def state_spin_orbit_shift(*, atoms, r_angstrom, charge, symmetry_label, irrep_n
             "method": f"CASSCF/{policy.basis} AMFI RASSI (OpenMolcas)"}
 
 
+def run_two_component_states(selected: Mapping[str, tuple], output_dir: Path, policy) -> dict:
+    """2c X2CAMF-GCCSD(T) Delta_SO of the selected states (``spin_orbit_2c``); a completed result of the
+    same policy, state and distance is reused from <role>/two_component.json."""
+    import json
+    from dataclasses import asdict as _asdict
+    from .point_pool import core_slot
+    from .spin_orbit_2c import state_delta_so_2c
+    out = {}
+    for role, (req, cand) in selected.items():
+        path = Path(output_dir) / role / "two_component.json"
+        r = float(cand["r_central_angstrom"])
+        if path.exists():
+            old = json.loads(path.read_text())
+            if (old.get("status") == "COMPLETED" and old.get("policy") == _asdict(policy)
+                    and old.get("job_id") == req.job_id and abs(old.get("r_angstrom", -1.0) - r) < 1e-9):
+                out[role] = old
+                continue
+        print(f"[SOC-2c] {req.system} {role} {req.symmetry_label}", flush=True)
+        with core_slot():
+            res = state_delta_so_2c(atoms=req.atoms, r_angstrom=r, charge=req.charge, two_s=req.spin_2s,
+                                    irrep_nelec=req.irrep_nelec, policy=policy)
+        res["job_id"] = req.job_id
+        _save_json(path, res)
+        out[role] = res
+    # both charges with the same frozen core (the core terms of the per-state increments cancel in the
+    # EA only then): a state that froze more is recomputed with the smaller core of the other
+    counts = {role: tuple(r.get("frozen_core_orbitals") or ()) for role, r in out.items()
+              if r.get("status") == "COMPLETED"}
+    if len(counts) == 2 and counts["neutral"] != counts["anion"]:
+        common = tuple(min(a, b) for a, b in zip(counts["neutral"], counts["anion"]))
+        for role, (req, cand) in selected.items():
+            if counts[role] == common:
+                continue
+            print(f"[SOC-2c] {req.system} {role}: frozen core {counts[role]} -> {common}", flush=True)
+            with core_slot():
+                res = state_delta_so_2c(atoms=req.atoms, r_angstrom=float(cand["r_central_angstrom"]),
+                                        charge=req.charge, two_s=req.spin_2s, irrep_nelec=req.irrep_nelec,
+                                        policy=policy, frozen_core_orbitals=common)
+            res["job_id"] = req.job_id
+            _save_json(Path(output_dir) / role / "two_component.json", res)
+            out[role] = res
+    return out
+
+
+def two_component_ea_increment(states: Mapping[str, Mapping[str, Any]], policy) -> tuple[float, float]:
+    """(Delta_EA_SO, bound) in eV from the two states' 2c increments: EA = E(neutral) - E(anion).
+    Bound: ``policy.relative_bound`` x |Delta_EA_SO| plus the change from CCSD to CCSD(T)
+    (correlation of the spin-orbit increment not converged)."""
+    n, a = states["neutral"]["delta_so_ev"], states["anion"]["delta_so_ev"]
+    delta = n["ccsd(t)"] - a["ccsd(t)"]
+    triples = abs(delta - (n["ccsd"] - a["ccsd"]))
+    return delta, policy.relative_bound * abs(delta) + triples
+
+
 def run_spin_orbit_stage(*, electronic_ea: Mapping[str, Any], requests: Sequence[Any], output_dir: Path,
                          policy: SpinOrbitStagePolicy = SpinOrbitStagePolicy(),
-                         competitors: Sequence[Mapping[str, Any]] = ()) -> dict:
+                         competitors: Sequence[Mapping[str, Any]] = (), two_component: Any = None) -> dict:
+    """``two_component``: a ``spin_orbit_2c.TwoComponentSOPolicy`` -> molecules beyond Kr get the 2c
+    X2CAMF-GCCSD(T) increment of the selected states (multistate layer only when a state falls
+    outside the 2c scheme); None keeps the SO-XMS-CASPT2 multistate layer."""
     output_dir = Path(output_dir)
     record: dict[str, Any] = {"stage": "SPIN_ORBIT_FIRST_ORDER", "policy": asdict(policy),
                               "is_production_ea": False, "validation_metadata_used_in_computation": False}
@@ -288,6 +345,33 @@ def run_spin_orbit_stage(*, electronic_ea: Mapping[str, Any], requests: Sequence
     template = {}
     for req in requests:
         template.setdefault(req.job_id, req)
+    if two_component is not None:
+        selected = {}
+        for role in ("neutral", "anion"):
+            job_id = electronic_ea[f"selected_{role}_job"]
+            cand = next(c for c in electronic_ea["candidates"][role] if c["job_id"] == job_id)
+            req = template.get(job_id)
+            if req is None:
+                return done(status="NOT_ATTEMPTED", reason=f"{role}: no request template for {job_id}")
+            selected[role] = (req, cand)
+        from .spin_orbit_multistate import applies
+        if applies(selected["neutral"][0].atoms):
+            two_c = run_two_component_states(selected, output_dir, two_component)
+            record["two_component"] = {role: {k: r.get(k) for k in ("status", "method", "delta_so_ev", "omega_twice",
+                                                                    "seconds")} for role, r in two_c.items()}
+            if all(r["status"] == "COMPLETED" for r in two_c.values()):
+                record["stage"] = "SPIN_ORBIT_TWO_COMPONENT_CC"
+                record["states"] = {role: {"status": "CLEARED", "method": r["method"],
+                                           "delta_so_ev": r["delta_so_ev"]["ccsd(t)"],
+                                           "delta_so_ccsd_ev": r["delta_so_ev"]["ccsd"],
+                                           "delta_so_hf_ev": r["delta_so_ev"]["hf"], "omega_twice": r["omega_twice"],
+                                           "r_angstrom": r["r_angstrom"], "symmetry_label": selected[role][0].symmetry_label}
+                                    for role, r in two_c.items()}
+                record["competitor_spin_orbit"] = "NOT_COMPUTED_TWO_COMPONENT_SELECTED_STATES_ONLY"
+                delta, bound = two_component_ea_increment(two_c, two_component)
+                return done(status="CLEARED", delta_ea_so_ev=delta, bound_ev=bound)
+            # one state outside the two-component scheme: both states go to the multistate layer
+            # (per-state increments of the two schemes differ by the closed-shell core terms)
     states = {}
     for role in ("neutral", "anion"):
         job_id = electronic_ea[f"selected_{role}_job"]
