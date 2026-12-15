@@ -93,10 +93,16 @@ def _init_worker(threads: int, slot_dir: str | None, n_slots: int,
 # hardware thread (OpenBLAS dgemm best at 20 threads, MKL at 40, 80 slower).  The CPU gate used the
 # 80 logical CPUs and 1.25 x 80 committed threads, the run scripts 32 core slots of 10 threads; on
 # 2026-12-10 verify9 alone ran ~150 runnable threads (load 250): every point took several times its
-# time.  Now the core slots of a run are capped at THREAD_BUDGET // threads (44 // 10 = 4 tasks of
-# 10 threads) and the gate compares against the physical cores.  OPENEA_THREAD_BUDGET overrides.
+# time.  The core slots of a run are capped at THREAD_BUDGET // threads.  2026-12-15 (user): the 80
+# logical CPUs are usable and the second hardware thread does pay off in the real runs, so the budget
+# and the gate count logical CPUs (80 // 10 = 8 tasks of 10 threads; 44 before).
+# OPENEA_THREAD_BUDGET overrides.
 THREAD_BUDGET_ENV = "OPENEA_THREAD_BUDGET"
-THREAD_BUDGET_PER_CORE = 1.1
+THREAD_BUDGET_PER_CORE = 1.1     # committed-thread overcommit of the CPU gate (of the logical CPUs)
+
+
+def logical_cpus() -> int:
+    return os.cpu_count() or 1
 
 
 def physical_cores(cpuinfo: str | None = None) -> int:
@@ -121,7 +127,7 @@ def thread_budget() -> int:
     try:
         return max(1, int(os.environ[THREAD_BUDGET_ENV]))
     except (KeyError, ValueError):
-        return max(1, int(round(THREAD_BUDGET_PER_CORE * physical_cores())))
+        return logical_cpus()
 
 
 def capped_slots(n_slots: int, threads: int, budget: int | None = None) -> int:
@@ -141,7 +147,7 @@ def configure_point_pool(*, workers: int, threads: int, slot_dir: str | Path | N
     _N_SLOTS = capped_slots(n_slots, _THREADS) if _SLOT_DIR else 0
     if _SLOT_DIR and _N_SLOTS < int(n_slots):
         print(f"[CPU BUDGET] {n_slots} core slots x {_THREADS} threads exceed the budget of {thread_budget()} "
-              f"threads ({physical_cores()} physical cores): {_N_SLOTS} slots", flush=True)
+              f"threads ({logical_cpus()} logical CPUs): {_N_SLOTS} slots", flush=True)
     _MEM_LIMIT_FRAC = float(mem_limit_frac) if _SLOT_DIR else 0.0
     _MEM_RESERVE_MB = max(0, int(mem_reserve_mb))
     if _SLOT_DIR:
@@ -420,7 +426,7 @@ CPU_GATE_HEAD_POLL_S = 0.25
 # logical cores (2026-12-01, load 220; OpenMP barriers wait for descheduled threads).  1.25 (user
 # decision 2026-12-01): about 10 tasks of 10 threads.  OPENEA_THREAD_OVERCOMMIT overrides.
 THREAD_OVERCOMMIT_ENV = "OPENEA_THREAD_OVERCOMMIT"
-DEFAULT_THREAD_OVERCOMMIT = THREAD_BUDGET_PER_CORE   # of the physical cores
+DEFAULT_THREAD_OVERCOMMIT = THREAD_BUDGET_PER_CORE   # of the logical CPUs
 
 
 def cpu_gate_admits(load: float, ncpu: int, held: int, threads: int, frac: float, ramping: int = 0,
@@ -548,7 +554,7 @@ def _wait_for_cpu(handle) -> None:
         frac = 1.0
     if frac <= 0.0:
         return
-    ncpu = physical_cores()   # busy logical CPUs measured against the physical cores (2026-12-10)
+    ncpu = logical_cpus()   # busy logical CPUs against the logical CPUs (2026-12-15; physical 12-10..14)
     announced = registered = False
     while True:
         with open(os.path.join(_SLOT_DIR, "cpugate.lock"), "a+") as gate, \
