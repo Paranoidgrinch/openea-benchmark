@@ -194,6 +194,9 @@ class AcquisitionSettings:
     # Building block B1 (2026-12-13): molecules beyond Kr get the two-component X2CAMF-GCCSD(T)
     # spin-orbit increment (spin_orbit_2c); False keeps SO-XMS-CASPT2 (spin_orbit_multistate)
     two_component_soc: bool = True
+    # Building block B2a (2026-12-14): every valence configuration of a d-metal M-X pair (ionic model)
+    # as its own pure-Lambda determinant + CCSD(T); states Route A did not have widen the EA
+    tm_screen_stage: bool = True
     sr_stage: bool = False
     post_cc_stage: bool = False
     # Delta_Q basis option of the post-CC layer, chosen per run ("cc-pvdz" | "aug-cc-pvdz";
@@ -631,6 +634,12 @@ def run_benchmark_acquisition(
                                         competitor_blocks_dir=output_dir / "mr_competitors" / "blocks")
         return cc_comp, mr_comp, gap
 
+    def stage_tm_screen():
+        if electronic_ea is None or not settings.tm_screen_stage or unbound:
+            return None
+        from .tm_screen_stage import run_tm_screen_stage
+        return run_tm_screen_stage(electronic_ea=electronic_ea, requests=live, output_dir=output_dir / "tm_screen")
+
     def stage_nuclear():
         if electronic_ea is None or not settings.zpe_stage or unbound:
             return None
@@ -645,11 +654,12 @@ def run_benchmark_acquisition(
     # the sum (BO verify_v1: CV 2.1 h, ZPE 8.2 h and post-CC 42.6 h had run one after the
     # other).  OPENEA_CONCURRENT_STAGES=0 restores the sequential order.
     stages = {"cv": stage_cv, "sr": stage_sr, "soc": stage_soc, "post_cc": stage_post_cc,
-              "competitors": stage_competitors, "nuclear": stage_nuclear}
+              "competitors": stage_competitors, "nuclear": stage_nuclear, "tm_screen": stage_tm_screen}
     outcomes = run_stages(stages, concurrent=os.environ.get(CONCURRENT_STAGES_ENV, "1") != "0")
     core_valence, scalar_relativity, spin_orbit = outcomes["cv"], outcomes["sr"], outcomes["soc"]
     post_ccsd_t, nuclear = outcomes["post_cc"], outcomes["nuclear"]
     cc_competitors, mr_competitors, mr_term_gap = outcomes["competitors"]
+    tm_screen = outcomes["tm_screen"]
 
     adiabatic = None
     if nuclear is not None:
@@ -669,6 +679,10 @@ def run_benchmark_acquisition(
             from .mr_term_gap import apply_mr_term_gaps
             adiabatic = apply_mr_term_gaps(adiabatic, mr_term_gap)
             _save(output_dir / "adiabatic_ea_mr.json", adiabatic)
+        if tm_screen is not None and tm_screen.get("status") in ("CLEARED", "BLOCKED"):
+            from .tm_screen_stage import apply_screen_states
+            adiabatic = apply_screen_states(adiabatic, tm_screen)
+            _save(output_dir / "adiabatic_ea_tm_screen.json", adiabatic)
 
     from .final_resolver import resolve_final_verdict
     final_verdict = resolve_final_verdict(electronic_ea=electronic_ea, cbs=cbs, adiabatic=adiabatic,

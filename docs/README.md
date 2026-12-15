@@ -14,7 +14,7 @@ One note per layer of the `symmetry-auto` route (see the pipeline table in the t
 | 8 Scalar relativity | `OPENEA_V1_SCALAR_RELATIVITY.md`, `OPENEA_V1_GENERIC_SCALAR_RELATIVITY_RUNNER.md` |
 | 9 Spin–orbit | `OPENEA_V1_SPIN_ORBIT_STAGE.md`, beyond Kr `OPENEA_V1_SPIN_ORBIT_2C.md` |
 | 10 Post-CCSD(T) | `OPENEA_V1_POST_CCSD_T_STAGE.md` |
-| 11 Multireference | `OPENEA_V1_MR_STAGE.md` |
+| 11 Multireference | `OPENEA_V1_MR_STAGE.md`; d-metal states missing from the scout: `OPENEA_V1_TM_SCREEN.md` |
 | 12 Nuclear motion | `OPENEA_V1_GENERIC_NUCLEAR_MOTION.md`, `OPENEA_V1_NUCLEAR_MOTION_ORCHESTRATION.md` |
 
 Notes on removed layers (old DFT-scout pipeline, G2/EOM continuum, DBOC, 4c probes,

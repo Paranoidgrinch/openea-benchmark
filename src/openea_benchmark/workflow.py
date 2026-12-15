@@ -314,6 +314,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip the first-order spin-orbit layer (OpenMolcas CASSCF/AMFI)",
     )
     parser.add_argument(
+        "--no-tm-screen", action="store_true",
+        help="Skip the d-metal configuration screen (every ionic-model configuration as a pure-Lambda "
+             "determinant + CCSD(T); states Route A did not have widen the EA)",
+    )
+    parser.add_argument(
         "--no-two-component-soc", action="store_true",
         help="Beyond Kr: SO-XMS-CASPT2 multistate layer instead of the 2c X2CAMF-GCCSD(T) increment",
     )
@@ -517,6 +522,7 @@ def _run_symmetry_auto(args) -> int:
             cv_stage=not args.no_cv and not args.no_electronic_ea,
             soc_stage=not args.no_soc and not args.no_electronic_ea,
             two_component_soc=not args.no_two_component_soc,
+            tm_screen_stage=not args.no_tm_screen and not args.no_electronic_ea,
             sr_stage=not args.no_sr and not args.no_electronic_ea,
             post_cc_stage=not args.no_post_cc and not args.no_electronic_ea,
             quadruples_basis=args.quadruples_basis or "aug-cc-pvdz",
