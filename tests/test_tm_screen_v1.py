@@ -129,6 +129,92 @@ def test_approximate_reference_state_is_evaluated_with_extra_allowance_not_block
     assert evaluate_screen(screen, "4Sigma-", {"4Sigma-"}, TMScreenStagePolicy(), 4.0, 3)["status"] == "BLOCKED"
 
 
+def test_spin_flip_finds_the_nh_singlet_coupling():
+    """NH X3Sigma- (pi+ alpha pi- alpha): SF-EOM-CCSD from the triplet determinant gives the triplet's
+    own M_S = 0 component near zero and the singlet coupling b1Sigma+ of the same configuration."""
+    from pyscf import gto
+    from openea_benchmark.axial.basis import axial_integrals
+    from openea_benchmark.axial.scf import axial_uhf, minao_density
+    from openea_benchmark.axial.sf_eom import lower_spin_gaps, sf_eom_ccsd
+    mol = gto.M(atom="N 0 0 0; H 0 0 1.036", basis="aug-cc-pvdz", spin=2, verbose=0)
+    ints = axial_integrals(mol, cholesky_tol=1e-8)
+    u = axial_uhf(ints, {0: (3, 3), 1: (1, 0), -1: (1, 0)}, minao_density(mol, ints))
+    res = sf_eom_ccsd(ints, u, mol.nelectron, 1, nroots=3)
+    gaps = lower_spin_gaps(res, 2)
+    ref = gaps["reference_root"]
+    assert ref["reference_overlap"] > 0.9 and abs(ref["multiplicity"] - 3.0) < 0.1
+    assert abs(ref["omega_hartree"]) * 27.2114 < 0.05
+    singlet = min(g["gap_ev"] for g in gaps["lower_spin"])
+    assert 2.7 < singlet < 2.9            # 2.81 eV (aug-cc-pVDZ, 1.036 A)
+
+
+def test_singles_spin_of_rohf_like_flips():
+    """<S^2> of single alpha -> beta flips from an ROHF-like quartet (identical alpha / beta orbitals):
+    S_-|Phi0> is the quartet (S(S+1) = 3.75), an orthogonal open-shell combination a doublet, a
+    core -> virtual flip has two more open shells."""
+    import numpy as np
+    from openea_benchmark.axial.sf_eom import singles_spin
+    n, na, nb = 8, 5, 2            # 2 closed, 3 open, 3 virtual
+    c = np.eye(n)
+    s = np.eye(n)
+    r = np.zeros((n - nb, na))     # r[a~ - nb, i]
+    for k in range(3):
+        r[k, 2 + k] = 1.0 / np.sqrt(3.0)
+    s2, ref = singles_spin(r, c, c, s, na, nb, 0)
+    assert s2 == pytest.approx(3.75) and ref == pytest.approx(1.0)
+    r = np.zeros((n - nb, na))
+    r[0, 2], r[1, 3] = 1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)
+    s2, ref = singles_spin(r, c, c, s, na, nb, 0)
+    assert s2 == pytest.approx(0.75) and ref == pytest.approx(0.0)
+    r = np.zeros((n - nb, na))
+    r[n - nb - 1, 0] = 1.0     # closed 0 -> virtual 7
+    s2, _ = singles_spin(r, c, c, s, na, nb, 0)
+    assert s2 == pytest.approx(0.75 + 2.0)
+
+
+def test_lower_spin_gaps_classify_reference_mixed_and_unconverged_roots():
+    from openea_benchmark.axial.sf_eom import SFRoot, lower_spin_gaps
+    ev = 1.0 / 27.211386245988
+    roots = [SFRoot(0.02 * ev, 7.5, 5.56, 0.94, 0.72, True), SFRoot(0.09 * ev, 6.4, 5.17, 0.92, 0.51, True),
+             SFRoot(1.74 * ev, 4.09, 4.17, 0.88, 0.0, True), SFRoot(2.42 * ev, 4.2, 4.2, 0.8, 0.0, False),
+             SFRoot(3.0 * ev, 4.0, 4.0, 0.3, 0.0, True)]
+    g = lower_spin_gaps({"roots": roots}, 5)          # sextet parent
+    assert g["reference_root"]["reference_overlap"] == pytest.approx(0.72)
+    assert [round(x["gap_ev"], 2) for x in g["lower_spin"]] == [1.72]
+    assert [round(x["gap_ev"], 2) for x in g["mixed"]] == [0.07]
+    assert [round(x["gap_ev"], 2) for x in g["unconverged"]] == [2.40]
+    assert [round(x["gap_ev"], 2) for x in g["unclear_spin"]] == [2.98]
+
+
+def test_spin_flip_states_become_candidates_and_failures_block():
+    from openea_benchmark.tm_screen_stage import TMScreenStagePolicy, evaluate_screen
+    ev27 = 27.211386245988
+    parent = _cfg("4Sigma-", 1, (1, 2, 2, 2, 1), -1.0, cc=-2.0)
+    parent.update(m_l=0, two_s=3, spin_flip={"status": "COMPLETED", "lower_spin": [{"gap_ev": 0.30}],
+                                              "mixed": [], "unconverged": [{"gap_ev": 0.9}]},
+                  casci_ladder_ev={"1": 0.3})
+    other = _cfg("4Phi", 1, (1, 1, 2, 2, 2), -1.0, cc=-2.0 + 0.2 / ev27)
+    other.update(m_l=3, two_s=3, spin_flip={"status": "FAILED: CCNotConverged"})
+    far = _cfg("4Pi", 2, (1, 2, 1, 1, 2), -1.0, cc=-2.0 + 2.0 / ev27)
+    far.update(m_l=1, two_s=3, spin_flip={"status": "FAILED: x"})
+    screen = {"configurations": [parent, other, far]}
+    pol = TMScreenStagePolicy()
+    ev = evaluate_screen(screen, "4Sigma-", {"4Sigma-", "4Phi", "4Pi", "2Pi"}, pol, 4.0, 3)
+    got = [g for g in ev["gaps"] if g.get("spin_flip_from") == "4Sigma-"]
+    assert sorted(round(g["gap_ev"], 2) for g in got) == [0.30, 0.90]
+    assert got[0]["label"] == "2Sigma?" and got[0]["can_be_ground_state"]
+    half = pol.allowance_ev + pol.spin_orbit_allowance_ev + pol.spin_flip_allowance_ev
+    assert got[0]["gap_lower_ev"] == pytest.approx(0.30 - half)
+    # 4d / 5d metal: heavy spin-orbit and spin-flip allowances
+    ev4 = evaluate_screen(screen, "4Sigma-", {"4Sigma-", "4Phi", "4Pi", "2Pi"}, pol, 4.0, 4)
+    got4 = min((g for g in ev4["gaps"] if g.get("spin_flip_from") == "4Sigma-"), key=lambda g: g["gap_ev"])
+    half4 = pol.allowance_ev + pol.heavy_spin_orbit_allowance_ev + pol.heavy_spin_flip_allowance_ev
+    assert pol.heavy_spin_flip_allowance_ev > pol.spin_flip_allowance_ev
+    assert got4["gap_lower_ev"] == pytest.approx(0.30 - half4)
+    # the failed spin flip of a parent near the ground state blocks, a far one does not
+    assert len(ev["blocking"]) == 1 and "4Phi" in ev["blocking"][0]
+
+
 def test_ecp_shells_are_not_occupied_twice():
     """def2 ECPs replace core shells: the screen occupies only the explicit electrons (AuO with
     Au ECP-60 had asked for 88 electrons in a 27-electron molecule)."""

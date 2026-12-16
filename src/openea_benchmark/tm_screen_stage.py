@@ -37,6 +37,11 @@ class TMScreenStagePolicy:
     heavy_spin_orbit_allowance_ev: float = 0.25
     sibling_window_ev: float = 0.3
     approximate_reference_allowance_ev: float = 0.10     # CCSD(T) on an unconverged (energy-stable) SCF
+    # a state of one spin less at CCSD(T)(high-spin parent) + SF-EOM-CCSD gap: extra allowance for the
+    # missing triples of the gap. Largest |SF-EOMCC(2,3) - SF-EOMCCSD| of the d^n s ions (def2-SVP,
+    # theory only; OPENEA_V1_TM_SCREEN.md): 3d 0.117 eV (Co+), 4d 0.201 eV (Mo+); rounded up to 0.05
+    spin_flip_allowance_ev: float = 0.15
+    heavy_spin_flip_allowance_ev: float = 0.25
 
 
 def job_label(job_id: str) -> str:
@@ -62,6 +67,7 @@ def evaluate_screen(screen: Mapping[str, Any], selected_label: str, route_labels
             f"selected state {selected_label} not among the screen's CCSD(T) states"]}
     e_sel = min(c["ccsd_t_hartree"] for c in sel)
     so = policy.spin_orbit_allowance_ev if row == 3 else policy.heavy_spin_orbit_allowance_ev
+    sf_allowance = policy.spin_flip_allowance_ev if row == 3 else policy.heavy_spin_flip_allowance_ev
     half = policy.allowance_ev + so
     gaps = []
     for c in cc:
@@ -72,6 +78,38 @@ def evaluate_screen(screen: Mapping[str, Any], selected_label: str, route_labels
         gaps.append({"label": c["label"], "s": c["s"], "d": c["d"], "gap_ev": gap, "gap_lower_ev": gap - h,
                      "gap_upper_ev": gap + h, "can_be_ground_state": gap - h < 0.0,
                      "approximate_reference": bool(c.get("approximate_reference"))})
+    # states of one spin less (spin-flip EOM-CCSD from each high-spin parent near the ground state):
+    # CCSD(T)(parent) + SF gap; mixed-spin and unconverged roots count as possible lower-spin states
+    from .tm_screen import LAMBDA_NAMES
+    sf_blocking = []
+    for c in cc:
+        sf = c.get("spin_flip")
+        if sf is None:
+            continue
+        parent_gap = (c["ccsd_t_hartree"] - e_sel) * HARTREE_TO_EV
+        h0 = half + sf_allowance + (policy.approximate_reference_allowance_ev
+                                    if c.get("approximate_reference") else 0.0)
+        lam = abs(int(c["m_l"]))
+        stem = f"{int(c['two_s']) - 1}{LAMBDA_NAMES[lam]}"      # multiplicity 2(S - 1) + 1 = 2S - 1
+        # a lower-spin coupling is not a single determinant: Route A's state of the same label (a
+        # determinant of another configuration) does not stand for it, so the label is only noted
+        covered = any(lbl.startswith(stem) for lbl in route_labels)
+        if sf.get("status") != "COMPLETED":
+            if parent_gap - h0 < 0.0:
+                sf_blocking.append(f"{c['label']} s={c['s']} d={c['d']}: spin flip {sf.get('status')}")
+            continue
+        ladder = {int(k): v for k, v in (c.get("casci_ladder_ev") or {}).items()}
+        if ladder and min(ladder, key=ladder.get) < int(c["two_s"]) - 2 and parent_gap - h0 < 0.0:
+            sf_blocking.append(f"{c['label']} s={c['s']} d={c['d']}: lowest spin coupling needs a double flip "
+                               f"(CASCI ladder {ladder})")
+        for kind in ("lower_spin", "mixed", "unconverged"):
+            for r in sf.get(kind, ()):
+                gap = parent_gap + float(r["gap_ev"])
+                h = h0 + (policy.approximate_reference_allowance_ev if kind == "unconverged" else 0.0)
+                gaps.append({"label": stem + ("?" if lam == 0 else ""), "s": c["s"], "d": c["d"], "gap_ev": gap,
+                             "gap_lower_ev": gap - h, "gap_upper_ev": gap + h, "can_be_ground_state": gap - h < 0.0,
+                             "spin_flip_from": c["label"], "spin_flip_gap_ev": float(r["gap_ev"]),
+                             "spin_flip_kind": kind, "route_a_has_label": covered})
     blocking = []
     conv = [c for c in cfgs if c.get("scf_converged")]
     e0 = min((c["scf_hartree"] for c in conv), default=None)
@@ -90,6 +128,7 @@ def evaluate_screen(screen: Mapping[str, Any], selected_label: str, route_labels
         if siblings or c["label"] in route_labels:
             continue        # the state is represented (converged sibling or a Route A candidate)
         blocking.append(f"{c['label']} s={c['s']} d={c['d']}: {'SCF' if failed_scf else 'CCSD(T)'} not converged")
+    blocking += sf_blocking
     return {**out, "status": "BLOCKED" if blocking else "CLEARED", "e_selected_hartree": e_sel, "gaps": gaps,
             "blocking": blocking, "half_width_ev": half}
 

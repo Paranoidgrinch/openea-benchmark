@@ -49,6 +49,7 @@ D_METAL_CORE = {3: 18, 4: 36, 5: 68}      # electrons below ns (n-1)d: [Ar], [Kr
 _NL = ((1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2), (4, 0), (4, 1), (4, 2), (4, 3), (5, 0), (5, 1), (5, 2))
 ECP_SHELLS = {0: (), 2: _NL[:1], 10: _NL[:3], 28: _NL[:6], 46: _NL[:9], 60: _NL[:10], 78: _NL[:13]}
 DUPLICATE_DIGITS = 6                       # SCF energies equal to 1e-6 Eh (same label): one determinant
+SPIN_LADDER_DOUBLE_PENALTY = 2.0           # Eh per double occupation of an open orbital in the spin ladder
 LAMBDA_NAMES = ("Sigma", "Pi", "Delta", "Phi", "Gamma", "H", "I")
 
 
@@ -60,8 +61,16 @@ class TMScreenPolicy:
     cholesky_tol: float = 1.0e-8
     with_cc: bool = True
     max_cc: int = 40                 # CCSD(T) at most for this many configurations (lowest SCF first)
+    # spin-flip EOM-CCSD (states of one spin less, same M_L) for every high-spin configuration whose
+    # CCSD(T) lies within this window of the screen's lowest one, or whose CASCI ladder breaks Hund's
+    # rule; the lower-spin couplings lie above their high-spin parent by the exchange splitting
+    spin_flip: bool = True
+    sf_window_ev: float = 1.0
+    sf_roots: int = 6
+    sf_max_subspace: int = 40
     # 2: shifted MOM rescue + CCSD(T) on unconverged references within the window (2026-12-15)
-    revision: int = 2
+    # 3: CASCI spin ladder (diagnostic) + spin-flip EOM-CCSD lower-spin states (2026-12-16)
+    revision: int = 3
 
 
 @dataclass(frozen=True)
@@ -353,6 +362,12 @@ def screen(*, atoms: Sequence[str], r_angstrom: float, charge: int, basis, polic
                            cc_diagnostics=diag)
             except CCNotConverged as exc:
                 rec["cc_status"] = f"NOT_CONVERGED: {exc}"
+            if rec["two_s"] >= 2:
+                try:
+                    rec["casci_ladder_ev"] = {str(k): v for k, v in spin_ladder(ints, res, rec["m_l"],
+                                                                                 rec["two_s"]).items()}
+                except Exception as exc:      # recorded; the stage treats a missing ladder as not computed
+                    rec["casci_ladder_error"] = f"{type(exc).__name__}: {exc}"
             rec["cc_seconds"] = time.time() - t
             if verbose:
                 print(f"[TM-SCREEN] CC {rec['label']:9s} s={rec['s']} d={rec['d']} {rec.get('ccsd_t_hartree')} "
@@ -362,6 +377,89 @@ def screen(*, atoms: Sequence[str], r_angstrom: float, charge: int, basis, polic
             emin = min(rec["ccsd_t_hartree"] for rec in cc)
             for rec in cc:
                 rec["cc_gap_ev"] = (rec["ccsd_t_hartree"] - emin) * HARTREE_TO_EV
+            if policy.spin_flip:
+                _spin_flip_states(records, mols, policy, verbose)
     out.update(status="COMPLETED", n_configurations=len(cfgs), n_scf_converged=len(conv),
                configurations=[r for r, _ in records], seconds=time.time() - t0)
     return out
+
+
+def _spin_flip_states(records, mols, policy: TMScreenPolicy, verbose: bool) -> None:
+    """SF-EOM-CCSD (axial/sf_eom.py) on the high-spin determinants near the lowest CCSD(T) state:
+    rec["spin_flip"] with the lower-spin gaps relative to the configuration's own S state."""
+    import time
+    from .adaptive.stage3_execution import valence_frozen_core_orbitals
+    from .axial.sf_eom import lower_spin_gaps, sf_eom_ccsd, sf_memory_mb
+    from .point_pool import core_slot
+    for rec, res in sorted(records, key=lambda x: x[0].get("ccsd_t_hartree", 1e9)):
+        if rec.get("ccsd_t_hartree") is None or rec["two_s"] < 2 or res is None:
+            continue
+        non_hund = any(v < 0.0 for v in (rec.get("casci_ladder_ev") or {}).values())
+        if rec["cc_gap_ev"] > policy.sf_window_ev and not non_hund:
+            continue
+        mol, ints = mols[rec["two_s"]]
+        t = time.time()
+        try:
+            nf = valence_frozen_core_orbitals(mol)
+            with core_slot(reserve_mb=sf_memory_mb(res, nf, policy.sf_max_subspace)):
+                sf = sf_eom_ccsd(ints, res, mol.nelectron, nf, nroots=policy.sf_roots,
+                                 max_subspace=policy.sf_max_subspace)
+            gaps = lower_spin_gaps(sf, rec["two_s"])
+            rec["spin_flip"] = {"status": "COMPLETED" if gaps["reference_root"] else "NO_REFERENCE_ROOT",
+                                "e_ccsd_corr_hartree": sf["e_ccsd"], "max_t1": sf["max_t1"], **gaps}
+        except Exception as exc:          # recorded; the stage blocks on it where it matters
+            rec["spin_flip"] = {"status": f"FAILED: {type(exc).__name__}: {exc}"}
+        rec["spin_flip"]["seconds"] = time.time() - t
+        if verbose:
+            low = [round(g["gap_ev"], 3) for g in rec["spin_flip"].get("lower_spin", ())]
+            print(f"[TM-SCREEN] SF {rec['label']:9s} s={rec['s']} d={rec['d']} {rec['spin_flip']['status'][:40]} "
+                  f"lower spin {low} ({rec['spin_flip']['seconds']:.0f} s)", flush=True)
+
+
+def spin_ladder(ints, res, m_l: int, two_s: int) -> dict[int, float]:
+    """Pure spin couplings of one high-spin configuration: {2S': E(lowest 2S' coupling) - E(2S)} in eV
+    for every 2S' below the configuration's 2S.
+
+    Open orbitals: the 2S natural orbitals of its UHF density with occupation closest to 1 (the
+    pairs a UHF polarizes, e.g. 1.3 / 0.7, stay doubly occupied / empty); the others above 1 are the
+    core.  CASCI over the open orbitals with every open orbital singly occupied (double occupation
+    penalized: the doubly occupied arrangements are other configurations of the screen), M_L by
+    penalty, S by fix_spin.  The couplings are exchange splittings in the configuration's own
+    orbitals; Hund's rule puts the high spin lowest for metal-centred shells."""
+    from scipy.linalg import eigh
+    from pyscf.fci import addons, direct_nosym
+    from .state_funnel import _penalized, cas_hamiltonian
+    if two_s < 2:
+        return {}
+    ca, cb = res.mo_coeff
+    na, nb = res.nocc
+    d = ca[:, :na] @ ca[:, :na].T + cb[:, :nb] @ cb[:, :nb].T
+    s = ints.ovlp
+    nos = []
+    for m in np.unique(ints.m):
+        idx = np.flatnonzero(ints.m == m)
+        sm = s[np.ix_(idx, idx)]
+        w, v = eigh(sm @ d[np.ix_(idx, idx)] @ sm, sm)
+        for j in range(len(idx)):
+            c = np.zeros(s.shape[0])
+            c[idx] = v[:, j]
+            nos.append((float(w[j]), int(m), c))
+    order = sorted(range(len(nos)), key=lambda k: abs(nos[k][0] - 1.0))
+    open_k = set(order[:two_s])
+    core = [nos[k] for k in range(len(nos)) if k not in open_k and nos[k][0] > 1.0]
+    opn = [nos[k] for k in sorted(open_k)]
+    ml_core = sum(2 * m for _, m, _ in core)
+    m_open = [m for _, m, _ in opn]
+    e_core, h1, eri = cas_hamiltonian(ints, np.array([c for *_, c in core]).T, np.array([c for *_, c in opn]).T)
+    hp, ep, ec = _penalized(h1, eri, e_core, m_open, m_l - ml_core)
+    k = np.arange(two_s)
+    ep = ep.copy()
+    ep[k, k, k, k] += SPIN_LADDER_DOUBLE_PENALTY        # + lambda n_p,alpha n_p,beta on every open orbital
+    energies = {}
+    for ts_ in range(two_s % 2, two_s + 1, 2):
+        nal = (two_s + ts_) // 2
+        solver = addons.fix_spin_(direct_nosym.FCISolver(), shift=0.5, ss=0.25 * ts_ * (ts_ + 2))
+        solver.max_cycle, solver.conv_tol = 200, 1e-10
+        e, _ = solver.kernel(hp, ep, two_s, (nal, two_s - nal), nroots=1, ecore=ec)
+        energies[ts_] = float(np.atleast_1d(e)[0])
+    return {k_: (v - energies[two_s]) * HARTREE_TO_EV for k_, v in energies.items() if k_ < two_s}
