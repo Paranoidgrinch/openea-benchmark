@@ -127,3 +127,36 @@ def test_approximate_reference_state_is_evaluated_with_extra_allowance_not_block
     # without a CCSD(T) energy the same configuration blocks
     del rec["ccsd_t_hartree"]
     assert evaluate_screen(screen, "4Sigma-", {"4Sigma-"}, TMScreenStagePolicy(), 4.0, 3)["status"] == "BLOCKED"
+
+
+def test_ecp_shells_are_not_occupied_twice():
+    """def2 ECPs replace core shells: the screen occupies only the explicit electrons (AuO with
+    Au ECP-60 had asked for 88 electrons in a 27-electron molecule)."""
+    from openea_benchmark.tm_screen import closed_shells
+    assert closed_shells(68, 60) == [(5, 0), (5, 1)]                       # Au: [Xe]4f14 minus 1s-4f
+    assert closed_shells(54, 28) == [(4, 0), (4, 1), (4, 2), (5, 0), (5, 1)]  # I-: [Xe] minus 1s-3d
+    assert closed_shells(36, 28) == [(4, 0), (4, 1)]                       # Mo: [Kr] minus 1s-3d
+    assert closed_shells(18) == [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1)]
+    with pytest.raises(ValueError):
+        closed_shells(18, 28)
+
+
+@pytest.mark.parametrize("atoms,charge", [(("Au", "O"), 0), (("Au", "O"), -1), (("Sc", "I"), 0), (("Ag", "O"), -1),
+                                          (("Fe", "O"), -1)])
+def test_occupation_matches_the_molecule_with_ecp_bases(atoms, charge):
+    from openea_benchmark import tm_screen as ts
+    from openea_benchmark.state_funnel import build_molecule
+    model = ts.ionic_model(atoms, charge)
+    for cfg in ts.configurations(model["n_valence"])[:3]:
+        mol = build_molecule(atoms, 2.0, charge, cfg.two_s, "def2-TZVPPD", symmetry=False)
+        occ = ts.molecular_occupation(model, atoms, cfg, [mol.atom_nelec_core(i) for i in range(2)])
+        assert sum(a + b for a, b in occ.values()) == mol.nelectron
+        assert sum(a - b for a, b in occ.values()) == cfg.two_s
+
+
+def test_failed_screen_blocks_the_verdict():
+    from openea_benchmark.tm_screen_stage import apply_screen_states
+    adiabatic = {"ea0_ev": 2.0, "ea0_lower_ev": 1.9, "ea0_upper_ev": 2.1, "status": "BOUND_CONFIRMED"}
+    out = apply_screen_states(adiabatic, {"status": "SCREEN_FAILED", "reason": "neutral: FAILED"})
+    assert out["status"] == "NEED_MORE_EVIDENCE_TM_SCREEN" and "failed" in out["reason"]
+    assert apply_screen_states(adiabatic, {"status": "NOT_APPLICABLE"})["status"] == "BOUND_CONFIRMED"

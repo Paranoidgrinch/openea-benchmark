@@ -679,7 +679,7 @@ def run_benchmark_acquisition(
             from .mr_term_gap import apply_mr_term_gaps
             adiabatic = apply_mr_term_gaps(adiabatic, mr_term_gap)
             _save(output_dir / "adiabatic_ea_mr.json", adiabatic)
-        if tm_screen is not None and tm_screen.get("status") in ("CLEARED", "BLOCKED"):
+        if tm_screen is not None and tm_screen.get("status") in ("CLEARED", "BLOCKED", "SCREEN_FAILED"):
             from .tm_screen_stage import apply_screen_states
             adiabatic = apply_screen_states(adiabatic, tm_screen)
             _save(output_dir / "adiabatic_ea_tm_screen.json", adiabatic)

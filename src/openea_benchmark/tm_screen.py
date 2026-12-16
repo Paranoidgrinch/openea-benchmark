@@ -44,6 +44,10 @@ import numpy as np
 from .electronic_ea_stage import HARTREE_TO_EV
 
 D_METAL_CORE = {3: 18, 4: 36, 5: 68}      # electrons below ns (n-1)d: [Ar], [Kr], [Xe]4f14
+# shells (n, l) an ECP of that many electrons replaces, in (n, l) order: def2 ECP-28 (Rb-Xe) 1s-3d,
+# ECP-46 (Cs-La) 1s-4d, ECP-60 (Hf-Rn) 1s-4f; ECP-10 / ECP-2 of small-core sets.
+_NL = ((1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2), (4, 0), (4, 1), (4, 2), (4, 3), (5, 0), (5, 1), (5, 2))
+ECP_SHELLS = {0: (), 2: _NL[:1], 10: _NL[:3], 28: _NL[:6], 46: _NL[:9], 60: _NL[:10], 78: _NL[:13]}
 DUPLICATE_DIGITS = 6                       # SCF energies equal to 1e-6 Eh (same label): one determinant
 LAMBDA_NAMES = ("Sigma", "Pi", "Delta", "Phi", "Gamma", "H", "I")
 
@@ -153,12 +157,39 @@ def ionic_model(atoms: Sequence[str], charge: int) -> dict:
             "partner_accepts": PARTNER_ACCEPTS[partner]}
 
 
-def molecular_occupation(model: dict, atoms: Sequence[str], cfg: DConfig) -> dict[int, tuple[int, int]]:
-    """Axial occupation per m: metal core + partner closed anion shell + the configuration."""
-    from .axial.ln_diatomic import atomic_number, closed_per_m
+def closed_shells(n_core: int, n_ecp: int = 0) -> list[tuple[int, int]]:
+    """Closed (n, l) shells of a noble-gas core ([Ar], [Kr], [Xe]4f14, partner anions) that are
+    explicit electrons: the core minus the shells an ECP of ``n_ecp`` electrons replaces.
+
+    Without this the screen of every metal / partner with an ECP basis (def2: Rb onwards) occupied
+    the ECP's shells too: AuO (def2-TZVPPD, Au ECP-60) asked for 88 electrons in a molecule of 27,
+    the SCF ended at +251 Eh and CCSD(T) on it crashed the run (validation_heavy, 2026-12-15)."""
+    from .axial.ln_diatomic import NOBLE_CORES
+    shells = list(NOBLE_CORES[n_core])
+    for sh in ECP_SHELLS[n_ecp]:
+        if sh not in shells:
+            raise ValueError(f"ECP-{n_ecp} replaces shell {sh}, not in the {n_core}-electron core")
+        shells.remove(sh)
+    return shells
+
+
+def _per_m(shells) -> dict[int, int]:
+    occ: dict[int, int] = {}
+    for _, l in shells:
+        for m in range(-l, l + 1):
+            occ[m] = occ.get(m, 0) + 1
+    return occ
+
+
+def molecular_occupation(model: dict, atoms: Sequence[str], cfg: DConfig,
+                         nelec_ecp: Sequence[int] = (0, 0)) -> dict[int, tuple[int, int]]:
+    """Axial occupation per m: metal core + partner closed anion shell + the configuration, without
+    the electrons each atom's ECP replaces (``nelec_ecp`` per atom index)."""
+    from .axial.ln_diatomic import atomic_number
     occ: dict[int, list[int]] = {}
-    for n_core in (model["core"], atomic_number(atoms[model["partner"]]) + model["partner_accepts"]):
-        for m, k in closed_per_m(n_core).items():
+    for i, n_core in ((model["metal"], model["core"]),
+                      (model["partner"], atomic_number(atoms[model["partner"]]) + model["partner_accepts"])):
+        for m, k in _per_m(closed_shells(n_core, int(nelec_ecp[i]))).items():
             a, b = occ.setdefault(m, [0, 0])
             occ[m] = [a + k, b + k]
     for m, (a, b) in cfg.per_m().items():
@@ -172,7 +203,7 @@ def ion_orbitals(mol, model: dict, atoms: Sequence[str], cfg: DConfig, cholesky_
     metal basis (and ECP)."""
     from pyscf import gto
     from .axial.basis import axial_integrals
-    from .axial.ln_diatomic import atomic_number, closed_per_l
+    from .axial.ln_diatomic import atomic_number
     from .axial.scf import atomic_blocks, atomic_occupation, axial_uhf, minao_density
     el = atoms[model["metal"]]
     q = atomic_number(el) - model["core"] - cfg.n
@@ -181,7 +212,9 @@ def ion_orbitals(mol, model: dict, atoms: Sequence[str], cfg: DConfig, cholesky_
                  ecp={el: mol._ecp[label]} if label in mol._ecp else {}, charge=q, spin=cfg.two_s, verbose=0)
     from .state_funnel import _hcore
     ints = axial_integrals(atom, hcore_ao=_hcore(atom), cholesky_tol=cholesky_tol)
-    closed = closed_per_l(model["core"])
+    closed: dict[int, int] = {}
+    for _, l in closed_shells(model["core"], int(atom.atom_nelec_core(0))):
+        closed[l] = closed.get(l, 0) + 1
     alpha: dict[int, list[int]] = {}
     beta: dict[int, list[int]] = {}
     if cfg.s == 2:
@@ -194,6 +227,7 @@ def ion_orbitals(mol, model: dict, atoms: Sequence[str], cfg: DConfig, cholesky_
         if x == 2:
             beta.setdefault(2, []).append(m)
     occ = atomic_occupation(closed, alpha, beta)
+    _check_electrons(occ.values(), atom.nelectron, f"{el}{q:+d} ion")
     res = axial_uhf(ints, occ, minao_density(atom, ints), block_of_ao=atomic_blocks(atom, ints))
     return atom, res
 
@@ -203,7 +237,7 @@ def configuration_scf(mol, ints, model: dict, atoms: Sequence[str], cfg: DConfig
     valence s / d orbitals); (result, solver)."""
     from .axial.scf import axial_uhf, axial_uhf_sgm, embed_atomic_orbitals, minao_density
     atom, ion = ion_orbitals(mol, model, atoms, cfg, cholesky_tol)
-    n_core_shells = model["core"]
+    n_core_shells = model["core"] - int(atom.atom_nelec_core(0))      # explicit core electrons
 
     def follow(spin, j, m, weights):
         # the ion's valence orbitals: occupied s / d above the core (by l weight and energy order)
@@ -216,7 +250,8 @@ def configuration_scf(mol, ints, model: dict, atoms: Sequence[str], cfg: DConfig
     dm_x = minao_density(mol, ints)
     o = ~on_metal
     start = (dm_m[0] + dm_x[0] * np.outer(o, o), dm_m[1] + dm_x[1] * np.outer(o, o))
-    occupation = molecular_occupation(model, atoms, cfg)
+    occupation = molecular_occupation(model, atoms, cfg, [mol.atom_nelec_core(i) for i in range(mol.natm)])
+    _check_electrons(occupation.values(), mol.nelectron, cfg.label)
     res = axial_uhf(ints, occupation, start, reference=ref, follow="update")
     if res.converged:
         return res, "DIIS_MOM"
@@ -231,6 +266,12 @@ def configuration_scf(mol, ints, model: dict, atoms: Sequence[str], cfg: DConfig
     # the rescue variants to ~0.02 eV, NiO- 2Sigma+ 2026-12-15; CCSD(T) and its t1 guard decide)
     best = min((res, shifted, sgm), key=lambda x: x.e_tot)
     return best, "NOT_CONVERGED"
+
+
+def _check_electrons(occupation, nelectron: int, what: str) -> None:
+    n = sum(a + b for a, b in occupation)
+    if n != nelectron:
+        raise ValueError(f"{what}: occupation holds {n} electrons, the molecule {nelectron}")
 
 
 def _core_count(ion, spin: int, n_core_electrons: int) -> int:

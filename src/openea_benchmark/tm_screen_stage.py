@@ -171,6 +171,11 @@ def apply_screen_states(adiabatic: Mapping[str, Any] | None, stage: Mapping[str,
     from .mr_term_gap import SIGN_DECIDED_STATUSES
     from .vibrational_stage import binding_status
     out = dict(adiabatic)
+    if stage.get("status") == "SCREEN_FAILED":
+        # fail closed: an applicable screen that did not complete decides nothing
+        out.update(status="NEED_MORE_EVIDENCE_TM_SCREEN", tm_screen_status="SCREEN_FAILED",
+                   reason=f"configuration screen failed: {stage.get('reason')}")
+        return out
     if stage.get("status") not in ("CLEARED", "BLOCKED"):
         out["tm_screen_status"] = stage.get("status")
         return out
