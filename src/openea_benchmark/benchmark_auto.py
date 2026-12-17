@@ -197,6 +197,9 @@ class AcquisitionSettings:
     # Building block B2a (2026-12-14): every valence configuration of a d-metal M-X pair (ionic model)
     # as its own pure-Lambda determinant + CCSD(T); states Route A did not have widen the EA
     tm_screen_stage: bool = True
+    # Building block B3 (2026-12-17): CCSD(T) of the selected states also on PW91 KS orbitals for
+    # molecules with a d metal; |EA(PW91) - EA(HF)| widens the EA_0 interval
+    reference_orbital_stage: bool = True
     sr_stage: bool = False
     post_cc_stage: bool = False
     # Delta_Q basis option of the post-CC layer, chosen per run ("cc-pvdz" | "aug-cc-pvdz";
@@ -640,6 +643,16 @@ def run_benchmark_acquisition(
         from .tm_screen_stage import run_tm_screen_stage
         return run_tm_screen_stage(electronic_ea=electronic_ea, requests=live, output_dir=output_dir / "tm_screen")
 
+    def stage_reference_orbitals():
+        if electronic_ea is None or not settings.reference_orbital_stage or unbound:
+            return None
+        from .reference_orbitals_stage import ReferenceOrbitalPolicy, run_reference_orbital_stage
+        return run_reference_orbital_stage(
+            electronic_ea=electronic_ea, requests=live, point_records=point_result_records,
+            refinement_dir=output_dir / "electronic_ea" / "refinement_points",
+            output_dir=output_dir / "reference_orbitals",
+            policy=ReferenceOrbitalPolicy(max_memory_mb=settings.cbs_memory_mb))
+
     def stage_nuclear():
         if electronic_ea is None or not settings.zpe_stage or unbound:
             return None
@@ -654,12 +667,14 @@ def run_benchmark_acquisition(
     # the sum (BO verify_v1: CV 2.1 h, ZPE 8.2 h and post-CC 42.6 h had run one after the
     # other).  OPENEA_CONCURRENT_STAGES=0 restores the sequential order.
     stages = {"cv": stage_cv, "sr": stage_sr, "soc": stage_soc, "post_cc": stage_post_cc,
-              "competitors": stage_competitors, "nuclear": stage_nuclear, "tm_screen": stage_tm_screen}
+              "competitors": stage_competitors, "nuclear": stage_nuclear, "tm_screen": stage_tm_screen,
+              "reference_orbitals": stage_reference_orbitals}
     outcomes = run_stages(stages, concurrent=os.environ.get(CONCURRENT_STAGES_ENV, "1") != "0")
     core_valence, scalar_relativity, spin_orbit = outcomes["cv"], outcomes["sr"], outcomes["soc"]
     post_ccsd_t, nuclear = outcomes["post_cc"], outcomes["nuclear"]
     cc_competitors, mr_competitors, mr_term_gap = outcomes["competitors"]
     tm_screen = outcomes["tm_screen"]
+    reference_orbitals = outcomes["reference_orbitals"]
 
     adiabatic = None
     if nuclear is not None:
@@ -683,6 +698,10 @@ def run_benchmark_acquisition(
             from .tm_screen_stage import apply_screen_states
             adiabatic = apply_screen_states(adiabatic, tm_screen)
             _save(output_dir / "adiabatic_ea_tm_screen.json", adiabatic)
+        if reference_orbitals is not None and reference_orbitals.get("status") not in ("NOT_APPLICABLE", None):
+            from .reference_orbitals_stage import apply_reference_orbitals
+            adiabatic = apply_reference_orbitals(adiabatic, reference_orbitals)
+            _save(output_dir / "adiabatic_ea_reference_orbitals.json", adiabatic)
 
     from .final_resolver import resolve_final_verdict
     final_verdict = resolve_final_verdict(electronic_ea=electronic_ea, cbs=cbs, adiabatic=adiabatic,
