@@ -139,3 +139,53 @@ def test_lower_eom_root_in_the_selected_block_never_replaces_the_selected_energy
     monkeypatch.setattr(cc_competitors, "block_roots", fake_roots)
     rec = cc_block_task(refs, CCCompetitorPolicy(), ("Cu", "O"), -1, 1, "A1", 1.67, None, tmp_path / "s.json")
     assert rec["energies_hartree"] == [-1.0, -2.0]      # selected first; the lower state is a competitor
+
+
+def test_homonuclear_references_run_in_d2h():
+    """Stage 3 gives homonuclear occupations in D2h; the layer's blocks stay C2v (2026-12-17:
+    every C2 block had failed with "Molecule does not have irrep Ag")."""
+    from openea_benchmark.cc_competitors import C2V_ID, D2H_TO_C2V, point_group
+    assert point_group(("C", "O"), {"A1": (5, 5)}) == "C2v"
+    assert point_group(("C", "C"), {"Ag": (2, 2), "B1u": (2, 2)}) == "D2h"
+    assert point_group(("C", "C"), None) == "D2h"
+    assert point_group(("C", "C"), {"A1": (4, 4), "B1": (1, 1)}) == "C2v"
+    assert set(D2H_TO_C2V.values()) == set(C2V_ID)
+
+
+def test_homonuclear_block_in_d2h_equals_c2v():
+    """C2 X 1Sigmag+ (cc-pVDZ, 1.25 A): the singlet A2 block from the D2h occupation and from
+    the same occupation summed onto C2v give the same EOM-CCSD roots."""
+    from openea_benchmark.cc_competitors import D2H_TO_C2V, block_roots
+    pol = CCCompetitorPolicy(basis="cc-pvdz", max_memory_mb=4000)
+    d2h = {"Ag": [2, 2], "B1u": [2, 2], "B2u": [1, 1], "B3u": [1, 1]}
+    c2v: dict = {}
+    for k, (a, b) in d2h.items():
+        x = c2v.setdefault(D2H_TO_C2V[k], [0, 0])
+        x[0] += a
+        x[1] += b
+    r_d2h = block_roots(("C", "C"), 0, 1, "A2", 1.25, pol, {"two_s": 0, "irrep_nelec": d2h}, None)
+    r_c2v = block_roots(("C", "C"), 0, 1, "A2", 1.25, pol, {"two_s": 0, "irrep_nelec": c2v}, None)
+    assert len(r_d2h) >= 2
+    for a, b in zip(r_d2h[:2], r_c2v[:2]):
+        assert abs(a["e_hartree"] - b["e_hartree"]) < 1e-6
+
+
+def test_failed_block_reruns_unless_it_did_not_converge(tmp_path, monkeypatch):
+    import json
+    from dataclasses import asdict
+    ea, reqs = _ea_and_requests()
+    refs = stage_references(ea, reqs)
+    calls = []
+
+    def fake_roots(*args):
+        calls.append(args)
+        return [{"e_hartree": -1.0, "method": "EOM", "singles_weight": 1.0, "lambda": None, "parity": None}]
+
+    monkeypatch.setattr(cc_competitors, "block_roots", fake_roots)
+    pol = CCCompetitorPolicy()
+    base = {"charge": 0, "mult": 1, "irrep": "A2", "r": 1.72, "policy": asdict(pol), "status": "FAILED"}
+    (tmp_path / "code.json").write_text(json.dumps({**base, "error": "ValueError: Molecule does not have irrep Ag"}))
+    (tmp_path / "scf.json").write_text(json.dumps({**base, "error": "RuntimeError: UCCSD not converged (2S=2)"}))
+    assert cc_block_task(refs, pol, ("Cu", "O"), 0, 1, "A2", 1.72, None, tmp_path / "code.json")["status"] == "COMPLETED"
+    assert cc_block_task(refs, pol, ("Cu", "O"), 0, 1, "A2", 1.72, None, tmp_path / "scf.json")["status"] == "FAILED"
+    assert len(calls) == 1

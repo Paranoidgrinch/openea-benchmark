@@ -44,6 +44,10 @@ from .electronic_ea_stage import HARTREE_TO_EV, _save_json
 from .mr_competitors import MRCompetitorPolicy, run_mr_competitor_stage, selected_block
 
 C2V_IRREPS = ("A1", "A2", "B1", "B2")
+C2V_ID = {"A1": 0, "A2": 1, "B1": 2, "B2": 3}        # PySCF C2v irrep ids (XOR = product)
+# D2h irreps (molecular axis z, PySCF convention) collapsed onto C2v
+D2H_TO_C2V = {"Ag": "A1", "B1u": "A1", "B1g": "A2", "Au": "A2",
+              "B3u": "B1", "B2g": "B1", "B2u": "B2", "B3g": "B2"}
 
 
 @dataclass(frozen=True)
@@ -72,27 +76,30 @@ class CCCompetitorPolicy:
                                   max_memory_mb=self.max_memory_mb)
 
 
-def _molecule(atoms, r, charge, two_s, basis, max_memory_mb):
+def point_group(atoms, irrep_nelec=None) -> str:
+    """D2h for a homonuclear pair (Stage 3 gives its occupations in D2h; 2026-12-17 every C2
+    block failed with "Molecule does not have irrep Ag"), else C2v. A C2v occupation keeps C2v."""
+    if atoms[0] != atoms[1]:
+        return "C2v"
+    if irrep_nelec and all(k in C2V_ID for k in irrep_nelec):
+        return "C2v"
+    return "D2h"
+
+
+def _molecule(atoms, r, charge, two_s, basis, max_memory_mb, symmetry="C2v"):
     from pyscf import gto
     from .heavy_elements import mole_basis_kwargs
     return gto.M(atom=[(atoms[0], (0.0, 0.0, 0.0)), (atoms[1], (0.0, 0.0, float(r)))],
-                 **mole_basis_kwargs(atoms, basis), charge=charge, spin=two_s, symmetry="C2v",
+                 **mole_basis_kwargs(atoms, basis), charge=charge, spin=two_s, symmetry=symmetry,
                  verbose=0, max_memory=max_memory_mb, dump_input=False)
-
-
-def _irrep_id(mol, name: str) -> int:
-    return int(mol.irrep_id[list(mol.irrep_name).index(name)])
-
-
-def _irrep_name(mol, ident: int) -> str:
-    return str(mol.irrep_name[list(mol.irrep_id).index(int(ident))])
 
 
 def reference_scf(atoms, r, charge, two_s, irrep_nelec, policy: CCCompetitorPolicy):
     """Symmetric ROHF (RHF for a closed shell) in the given irrep occupation, SOSCF rescue."""
     from pyscf import scf
     from .heavy_elements import apply_hamiltonian
-    mol = _molecule(atoms, r, charge, two_s, policy.basis, policy.max_memory_mb)
+    mol = _molecule(atoms, r, charge, two_s, policy.basis, policy.max_memory_mb,
+                    symmetry=point_group(atoms, irrep_nelec))
     mf = apply_hamiltonian(scf.RHF(mol) if two_s == 0 else scf.ROHF(mol))
     if irrep_nelec:
         mf.irrep_nelec = ({k: int(v[0]) + int(v[1]) for k, v in irrep_nelec.items()} if two_s == 0
@@ -126,8 +133,11 @@ def _occupied_first(mf):
 
 
 def _orbsym(mol, coeff) -> np.ndarray:
+    """C2v irrep ids of the orbitals (D2h labels of a homonuclear molecule collapsed onto C2v:
+    the blocks are C2v, g and u together)."""
     from pyscf import symm
-    return np.asarray(symm.label_orb_symm(mol, mol.irrep_id, mol.symm_orb, coeff), dtype=int)
+    names = symm.label_orb_symm(mol, mol.irrep_name, mol.symm_orb, coeff)
+    return np.asarray([C2V_ID[D2H_TO_C2V.get(str(n), str(n))] for n in names], dtype=int)
 
 
 def _singles_weight(r1_parts, vector) -> float:
@@ -163,7 +173,7 @@ def block_roots(atoms, charge, mult, irrep, r, policy: CCCompetitorPolicy,
         mf = reference_scf(atoms, r, charge, ref["two_s"], ref.get("irrep_nelec"), policy)
         mol = mf.mol
         nfz = valence_frozen_core_orbitals(mol)
-        target = _irrep_id(mol, irrep)
+        target = C2V_ID[irrep]
         if kind == "keep" and ref["two_s"] == 0:
             from .post_ccsd_t_stage import occupation_ordered
             mf = occupation_ordered(mf)
@@ -249,7 +259,10 @@ def cc_block_task(references: Mapping[str, Any], cc_policy: CCCompetitorPolicy, 
     cache = Path(cache)
     if cache.is_file():
         cached = json.loads(cache.read_text())
-        if cached.get("policy") == asdict(cc_policy) and cached.get("status") in ("COMPLETED", "FAILED"):
+        # A failed block is reused only when its SCF / CC did not converge (deterministic);
+        # any other exception (a code error, e.g. the D2h occupations of 2026-12-17) reruns.
+        failed_ok = cached.get("status") == "FAILED" and str(cached.get("error", "")).startswith("RuntimeError")
+        if cached.get("policy") == asdict(cc_policy) and (cached.get("status") == "COMPLETED" or failed_ok):
             return cached
     record: dict[str, Any] = {"charge": charge, "mult": mult, "irrep": irrep, "r": float(r),
                               "policy": asdict(cc_policy), "method": "CCSD/EOM-CCSD"}

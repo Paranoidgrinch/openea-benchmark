@@ -44,6 +44,24 @@ gap in every run.  Now:
   block needs > 1.0 eV.
 - The run state lists only the candidates that remain open.
 
+### CC route for the same blocks (`cc_competitors.py`, runs first)
+
+- Same window, edge extensions and 0.3 eV exclusion test; block energies from
+  CCSD / EOM-EE-CCSD (spin-adapted singlets from a closed shell, spin-keeping from an
+  open shell, spin-flip for S <= 1/2 without a Stage-3 state of that spin). Roots with
+  singles weight < 0.8 are lowered by 0.7 eV. Validation (2026-11-20): NH, SO, S2
+  singlet blocks 0.06-0.13 eV above the measured T0.
+- The NEVPT2 layer runs only if the CC layer leaves a block open; a block is excluded
+  when either layer excludes it.
+- **Homonuclear molecules (fixed 2026-12-17, B2b):** Stage 3 gives their occupations
+  in D2h, the layer built the molecule in C2v, so every block failed ("Molecule does
+  not have irrep Ag"; C2: 78 of 78 points) and only the NEVPT2 layer decided. Now the
+  reference SCF runs in D2h and the orbital labels are collapsed onto the C2v blocks
+  (Ag, B1u -> A1; B1g, Au -> A2; B3u, B2g -> B1; B2u, B3g -> B2). C2 cc-pVDZ: the
+  roots of the D2h and of the summed C2v occupation agree to 1e-6 Eh.
+- A failed block is cached only when its SCF / CCSD did not converge; a block that
+  failed with any other exception (a code error) is recomputed on the next run.
+
 ## Patch 52: final verdict (`final_resolver.py`)
 
 `outcome` of every run is now one of `EA` (EA_0 with interval), `UNBOUND`, or
