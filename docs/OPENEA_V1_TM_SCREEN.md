@@ -175,13 +175,21 @@ correlated. Experiment is not used here.
 | Rh+ | 5Phi | -1.525 | -1.674 | -0.149 |
 | Pd+ | 4Phi | 0.801 | 0.808 | +0.008 |
 | Hf+ | 4Phi | 1.182 | 1.149 | -0.034 |
+| Ta+ | 5Phi | 0.477 | 0.479 | +0.002 |
+| W+ | 6Delta | 1.338 | 1.282 | -0.056 |
+| Re+ | 7Sigma+ | 2.302 | 2.282 | -0.020 |
+| Os+ | 6Delta | 1.408 | 1.202 | -0.207 |
+| Ir+ | 5Phi | 0.581 | 0.397 | -0.184 |
+| Pt+ | 4Phi | 1.202 | 1.185 | -0.017 |
+| Au+ | 3Delta | 0.681 | 0.632 | -0.048 |
 
-- Largest |effect|: 3d 0.117 eV (Co+), 4d 0.201 eV (Mo+). Rounded up to the next 0.05 eV:
-  **0.15 eV (3d), 0.25 eV (4d / 5d)** (`spin_flip_allowance_ev`, `heavy_spin_flip_allowance_ev`).
+- Largest |effect|: 3d 0.117 eV (Co+), 4d 0.201 eV (Mo+), 5d 0.207 eV (Os+). Rounded up to the
+  next 0.05 eV: **0.15 eV (3d), 0.25 eV (4d / 5d)** (`spin_flip_allowance_ev`,
+  `heavy_spin_flip_allowance_ev`).
 - The effect is mostly negative: SF-EOM-CCSD puts the lower spin too high, i.e. on the side
   where a state could be missed. The symmetric interval covers it.
-- 5d: only Hf+ measured so far; the other 5d ions were stopped by the memory guard of the test
-  runs (production near 60 % RAM). Until then 5d uses the 4d value.
+- 5d (Hf+ - Au+, ECP-60, Davidson subspace 12 to fit 14 GB): all within 0.21 eV.
+- Cu+: SF-EOMCC(2,3) converged the reference root twice and lost the singlet (also with 6 roots).
 - Basis dependence (def2-SVP here, def2-TZVPPD in the screen) is not measured.
 - Ru+ / Rh+ (and probably Fe+, Co+, Nb+, Mo+) have a d^(n+1) state in the same M_L sector as the
   lowest root; their effect is that of the s -> d spin flip.
